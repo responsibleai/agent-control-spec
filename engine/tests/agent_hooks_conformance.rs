@@ -21,11 +21,14 @@ use agent_control_spec::{
 use agent_hooks::ctk::{load_vectors, run_vector, Harness, IdentityPair, RunRecord, VectorSetup};
 use agent_hooks::{
     apply_transform_to_ctx, AgentContextBuilder, Decision, EnforcementMode, InterceptionBlocked,
-    InterceptionEmitter, Transform,
+    InterceptionEmitter, SpecVersion, Transform,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 mod common;
 
@@ -185,6 +188,10 @@ impl Harness for AcsReferenceHost {
         "agent-control-spec-reference-host"
     }
 
+    fn spec(&self) -> SpecVersion {
+        SpecVersion::V0_1
+    }
+
     fn capabilities(&self) -> Vec<String> {
         // bigint_json is NOT claimed: serde_json coerces beyond-u64
         // vector literals to f64 at load, so this host cannot present
@@ -201,7 +208,7 @@ impl Harness for AcsReferenceHost {
         self.scenario = setup.scenario;
         self.tool_log.clear();
         self.session_counter += 1;
-        let mut emitter = InterceptionEmitter::new(setup.mode, setup.resolver);
+        let mut emitter = InterceptionEmitter::new(self.spec(), setup.mode, setup.resolver);
         emitter.set_composition(setup.composition);
         emitter
             .set_identity_provider(setup.identity_provider)
@@ -229,6 +236,7 @@ impl Harness for AcsReferenceHost {
         }
         self.emitter = Some(emitter);
         self.builder = Some(AgentContextBuilder::new(
+            self.spec(),
             "acs-agent",
             "agent-control-spec-reference-host",
             &format!("sess-{}", self.session_counter),
@@ -337,20 +345,31 @@ fn read_provenance() -> Provenance {
     }
 }
 
-/// The `agent-hooks-sdk` version the engine resolves, read from the
-/// workspace lock file so the report names the SDK the run used.
-fn agent_hooks_sdk_version() -> String {
+/// The version and optional Git revision the workspace resolved.
+fn agent_hooks_sdk_build() -> (String, Option<String>) {
     let lock =
         std::fs::read_to_string(common::repo_root().join("Cargo.lock")).expect("read Cargo.lock");
     let mut lines = lock.lines();
     while let Some(line) = lines.next() {
         if line.trim() == "name = \"agent-hooks-sdk\"" {
-            return lines
+            let version = lines
                 .next()
                 .and_then(|next| next.trim().strip_prefix("version = \""))
                 .and_then(|rest| rest.strip_suffix('"'))
                 .expect("Cargo.lock: version follows the package name")
                 .to_owned();
+            let source = lines
+                .next()
+                .and_then(|next| next.trim().strip_prefix("source = \""))
+                .and_then(|rest| rest.strip_suffix('"'))
+                .expect("Cargo.lock: source follows the SDK version");
+            let revision = source.strip_prefix("git+").map(|git| {
+                git.rsplit_once('#')
+                    .expect("Cargo.lock: Git source includes a resolved revision")
+                    .1
+                    .to_owned()
+            });
+            return (version, revision);
         }
     }
     panic!("Cargo.lock does not resolve agent-hooks-sdk");
@@ -525,7 +544,7 @@ async fn reference_host_passes_the_agent_hooks_conformance_corpus() {
     // Persist the report next to the vendored corpus so the conformance
     // claim carries its evidence and the AGENT-HOOKS-0.1 section 13.3
     // claim tuple can be copied from it.
-    let sdk_version = agent_hooks_sdk_version();
+    let (sdk_version, sdk_revision) = agent_hooks_sdk_build();
     let mut profiles: Vec<String> = surface
         .profiles
         .keys()
@@ -570,6 +589,9 @@ async fn reference_host_passes_the_agent_hooks_conformance_corpus() {
          `null` provider |\n"
     ));
     report.push_str(&format!("| SDK | `rust@{sdk_version}` |\n"));
+    if let Some(revision) = sdk_revision {
+        report.push_str(&format!("| SDK Git commit | `{revision}` |\n"));
+    }
     report.push_str(&format!(
         "| Posture | `tool_seam_host_error: {}` (the default) |\n",
         surface.tool_seam_host_error.as_str()
@@ -584,9 +606,9 @@ async fn reference_host_passes_the_agent_hooks_conformance_corpus() {
         provenance.tag, provenance.commit, provenance.files
     ));
     report.push_str(
-        "\nThe harness registers this repository's `AcsInterceptor` with the\n\
-         agent-hooks `InterceptionEmitter` and drives the production dispatch\n\
-         path with mocked model and tool I/O.\n\n\
+        "\nThe CTK harness registers each vector's interceptors with the\n\
+         agent-hooks `InterceptionEmitter` and uses scripted model and tool I/O.\n\
+         A separate emitter session integration test drives `AcsInterceptor`.\n\n\
          ## Results by part\n\n\
          | Part | Passed | Failed | Skipped |\n| --- | --- | --- | --- |\n",
     );
@@ -634,18 +656,23 @@ async fn reference_host_passes_the_agent_hooks_conformance_corpus() {
     );
 }
 
-/// A policy that denies wire transfers above a threshold with an
-/// approval block, redacts account identifiers on tool results, and
-/// allows everything else.
-struct DemoPolicy;
+/// A policy that fails on a zero-amount transfer, requires approval for large
+/// transfers, and redacts account identifiers.
+struct DemoPolicy(AtomicUsize);
 
 impl PolicyDispatcher for DemoPolicy {
     fn evaluate(
         &self,
         invocation: &PreparedPolicyInvocation,
     ) -> Result<serde_json::Value, agent_control_spec::RuntimeError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
         let input = invocation.policy_input().expect("policy input");
         let target = &input["policy_target"]["value"];
+        if target["amount"].as_u64() == Some(0) {
+            return Err(RuntimeError::PolicyInvocationFailed(
+                "dispatcher failed".into(),
+            ));
+        }
         if target["amount"].as_u64().unwrap_or(0) > 10_000 {
             return Ok(json!({
                 "decision": "escalate",
@@ -693,15 +720,30 @@ async fn acs_interceptor_drives_control_through_an_emitter_session() {
             Ok(json!({}))
         }
     }
+    let policy = Arc::new(DemoPolicy(AtomicUsize::new(0)));
     let runtime =
-        agent_control_spec::Runtime::new(manifest, Arc::new(NoAnnotators), Arc::new(DemoPolicy))
+        agent_control_spec::Runtime::new(manifest, Arc::new(NoAnnotators), policy.clone())
             .expect("runtime");
 
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.register(Box::new(AcsInterceptor::new(runtime)));
 
+    let mut draft =
+        AgentContextBuilder::new(SpecVersion::Draft, "demo-agent", "acs-tests", "draft")
+            .pre_tool_call("draft-call", "wire_transfer", json!({"amount": 100}));
+    let blocked = emitter
+        .emit(&mut draft)
+        .await
+        .expect_err("wrong spec is blocked");
+    assert_eq!(
+        blocked.record.verdict.reason.as_deref(),
+        Some("host_error:context_invalid")
+    );
+    assert_eq!(policy.0.load(Ordering::Relaxed), 0);
+
     // Small transfer with an account identifier: the policy transforms.
-    let mut builder = AgentContextBuilder::new("demo-agent", "acs-tests", "session-1");
+    let mut builder =
+        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
     let mut ctx = builder.pre_tool_call(
         "tc-1",
         "wire_transfer",
@@ -722,4 +764,26 @@ async fn acs_interceptor_drives_control_through_an_emitter_session() {
         blocked.record.verdict.reason.as_deref(),
         Some("large_wire_transfer_requires_review")
     );
+
+    let mut host = AcsReferenceHost {
+        scenario: json!({
+            "tools": [{"name": "wire_transfer", "behavior": [{"return": {"ok": true}}]}]
+        }),
+        emitter: Some(emitter),
+        builder: Some(builder),
+        ..Default::default()
+    };
+    let blocked = host
+        .do_tool_call(&json!({"id": "tc-3", "name": "wire_transfer", "args": {"amount": 0}}))
+        .await
+        .expect_err("dispatcher error blocks the tool");
+    assert_eq!(
+        blocked.record.verdict.reason.as_deref(),
+        Some("runtime_error:policy_invocation_failed")
+    );
+    assert!(host.tool_log.is_empty());
+    host.do_tool_call(&json!({"id": "tc-4", "name": "wire_transfer", "args": {"amount": 100}}))
+        .await
+        .expect("the next valid tool call proceeds");
+    assert_eq!(host.tool_log.len(), 1);
 }
