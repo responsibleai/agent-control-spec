@@ -18,6 +18,7 @@ use agent_control_spec::{
 };
 use agent_hooks::{
     AgentContext, AgentContextBuilder, Decision, EnforcementMode, InterceptionEmitter, Interceptor,
+    SpecVersion,
 };
 use serde_json::json;
 use std::{
@@ -105,15 +106,12 @@ fn runtime(dispatcher: Arc<GatedDispatcher>) -> Runtime {
 /// interceptor runs, so a bare object would be denied as
 /// `host_error:context_invalid` before the dispatcher is reached.
 fn context() -> AgentContext {
-    AgentContextBuilder::new("demo-agent", "acs-tests", "session-1").pre_tool_call(
-        "tc-1",
-        "wire_transfer",
-        json!({"amount": 1}),
-    )
+    AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1")
+        .pre_tool_call("tc-1", "wire_transfer", json!({"amount": 1}))
 }
 
 fn bounded_emitter(interceptor: AcsInterceptor) -> InterceptionEmitter {
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.set_timeout(DEADLINE);
     emitter.register(Box::new(interceptor));
     emitter
@@ -210,7 +208,7 @@ async fn a_direct_caller_can_bound_intercept_with_a_timeout() {
 async fn evaluation_runs_on_a_worker_and_returns_the_dispatcher_verdict() {
     let (dispatcher, release, ran_on) = GatedDispatcher::new();
     release.send(()).expect("the dispatcher holds the gate");
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.register(Box::new(AcsInterceptor::new(runtime(dispatcher))));
 
     let mut ctx = context();

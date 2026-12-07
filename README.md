@@ -65,6 +65,14 @@ Rust builds require Rust 1.89 or newer. See
 [manifest parsing](docs/manifest-parsing.md) for YAML typing rules, host-controlled
 parsing budgets and parser dependency details.
 
+This draft checkout previews the unpublished Rust build from
+[Agent Hooks #297](https://github.com/responsibleai/agent-hooks/pull/297).
+Hosts using this checkout must use the same `agent-hooks-sdk` Git URL and
+revision as `engine/Cargo.toml` to share Rust types. Pass `SpecVersion::V0_1`
+as the first argument to both the emitter and context builder. The preview does
+not adopt the draft protocol or change the released wrapper SDK pins. Packaged
+installs require a vetted registry build and are blocked until one is available.
+
 Rust: add `agent-control-spec = "0.4.0-beta.1"` to `Cargo.toml`. Cargo
 does not match a pre-release from a bare version requirement, so name
 the exact string while the crate is pre-release. The bundled annotator

@@ -14,6 +14,7 @@ use agent_control_spec::{
 };
 use agent_hooks::{
     canonical_json, AgentContextBuilder, EnforcementMode, InterceptionEmitter, InterceptionRecord,
+    SpecVersion,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -521,11 +522,12 @@ async fn truncation_warning_lands_on_the_interception_record() {
 
     let records: Arc<Mutex<Vec<InterceptionRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = records.clone();
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.set_record_sink(move |record| sink.lock().unwrap().push(record.clone()));
     emitter.register(Box::new(AcsInterceptor::new(runtime)));
 
-    let mut builder = AgentContextBuilder::new("demo-agent", "acs-tests", "session-1");
+    let mut builder =
+        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
     let mut ctx = builder.pre_tool_call(
         "tc-1",
         "wire_transfer",
@@ -736,11 +738,12 @@ async fn a_forged_marker_never_reaches_the_interception_record() {
 
     let records: Arc<Mutex<Vec<InterceptionRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = records.clone();
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.set_record_sink(move |record| sink.lock().unwrap().push(record.clone()));
     emitter.register(Box::new(AcsInterceptor::new(runtime)));
 
-    let mut builder = AgentContextBuilder::new("demo-agent", "acs-tests", "session-1");
+    let mut builder =
+        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
     let mut ctx = builder.pre_tool_call("tc-1", "wire_transfer", json!({"amount": 100}));
     let blocked = emitter
         .emit(&mut ctx)
