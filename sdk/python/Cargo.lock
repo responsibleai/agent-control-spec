@@ -39,9 +39,8 @@ dependencies = [
 
 [[package]]
 name = "agent-hooks-sdk"
-version = "0.1.0-beta.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a634815f39911c36d1abaa9e2aff7e255e5a0d47723005b5d53a66650d0305c"
+version = "0.1.0-beta.4"
+source = "git+https://github.com/responsibleai/agent-hooks.git?rev=e49d427538a014ee6412806e6f7d78af7b0d4825#e49d427538a014ee6412806e6f7d78af7b0d4825"
 dependencies = [
  "async-trait",
  "futures-util",
