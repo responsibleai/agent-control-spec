@@ -151,6 +151,12 @@ def _discover(text, relative):
             reason = "generator function entry timing is unsupported"
         elif node.body[0].lineno == node.lineno:
             reason = "one-line function bodies are unsupported"
+        elif (
+            ast.get_docstring(node) is not None
+            and len(node.body) > 1
+            and node.body[0].end_lineno == node.body[1].lineno
+        ):
+            reason = "docstrings sharing a line with another statement are unsupported"
         elif any(
             isinstance(item, ast.Name) and item.id == "_acs_scan_check"
             for item in ast.walk(node)
@@ -324,6 +330,7 @@ def discover(root: Path):
 
 def instrument(text: str, routes: list[dict]) -> str:
     tree = ast.parse(text)
+    lines = text.splitlines(keepends=True)
     newline = "\r\n" if "\r\n" in text else "\n"
     edits = []
     for route in routes:
@@ -332,13 +339,12 @@ def instrument(text: str, routes: list[dict]) -> str:
             for item in tree.body
             if isinstance(item, FUNCTIONS) and item.name == route["function"]
         )
+        indent = lines[node.body[0].lineno - 1][: node.body[0].col_offset]
         index = 1 if ast.get_docstring(node) is not None else 0
         if index == len(node.body):
             line = node.end_lineno
-            indent = " " * node.body[0].col_offset
         else:
             line = node.body[index].lineno - 1
-            indent = " " * node.body[index].col_offset
         method = "check_async" if route["async"] else "check"
         arguments = ", ".join(f"{name!r}: {name}" for name in route["parameters"])
         statement = f"{'await ' if route['async'] else ''}_acs_scan_check({route['id']!r}, {{{arguments}}})"
@@ -348,7 +354,6 @@ def instrument(text: str, routes: list[dict]) -> str:
                 f"{indent}from acs_policy.guard import {method} as _acs_scan_check{newline}{indent}{statement}{newline}",
             )
         )
-    lines = text.splitlines(keepends=True)
     for line, insertion in sorted(edits, reverse=True):
         if line and not lines[line - 1].endswith(("\r", "\n")):
             lines[line - 1] += newline

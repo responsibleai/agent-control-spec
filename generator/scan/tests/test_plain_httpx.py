@@ -20,8 +20,8 @@ REQUIREMENT = f"HTTP POST URLs must be exactly {ENDPOINT}."
 TARGET = "app.py::http_post"
 
 
-def envelope(*, lookup="direct"):
-    tool = "scan_" + hashlib.sha256(TARGET.encode()).hexdigest()[:16]
+def envelope(*, lookup="direct", target=TARGET, requirement=REQUIREMENT):
+    tool = "scan_" + hashlib.sha256(target.encode()).hexdigest()[:16]
     reference = (
         "input.policy_target.value.url"
         if lookup == "direct"
@@ -30,8 +30,8 @@ def envelope(*, lookup="direct"):
     return {
         "bindings": [
             {
-                "target": TARGET,
-                "citations": [{"document": 0, "line": 1, "quote": REQUIREMENT}],
+                "target": target,
+                "citations": [{"document": 0, "line": 1, "quote": requirement}],
                 "tests": [
                     {
                         "name": "approved",
@@ -102,6 +102,23 @@ def apply_draft(root, out):
             destination.write_bytes(path.read_bytes())
 
 
+def run_application(root, script):
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            f"import sys; sys.path.insert(0, {str(root)!r})\n" + script,
+        ],
+        cwd=root,
+        text=True,
+        capture_output=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("lookup", ["direct", "literal", "repaired"])
 def test_native_httpx_guard_only_captures_named_json_arguments(
@@ -130,7 +147,6 @@ def test_native_httpx_guard_only_captures_named_json_arguments(
     client_type = "AsyncClient" if asynchronous else "Client"
     await_ = "await " if asynchronous else ""
     script = (
-        f"import sys; sys.path.insert(0, {str(root)!r})\n"
         "import asyncio, httpx, app\n"
         "from agent_hooks import InterceptionBlocked\n"
         "requests = []\n"
@@ -156,15 +172,182 @@ def test_native_httpx_guard_only_captures_named_json_arguments(
         "asyncio.run(run())\n"
         f"assert requests == [{ENDPOINT!r}] * 2, requests\n"
     )
-    result = subprocess.run(
-        [sys.executable, "-I", "-c", script],
-        cwd=root,
-        text=True,
-        capture_output=True,
-        timeout=120,
-        check=False,
+    run_application(root, script)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("scope", ["module", "local", "context"])
+def test_native_httpx_guard_for_created_clients(tmp_path, asynchronous, scope):
+    prefix, await_ = ("async ", "await ") if asynchronous else ("", "")
+    client_type = "AsyncClient" if asynchronous else "Client"
+    creation = f"httpx.{client_type}(transport=httpx.MockTransport(transport))"
+    bodies = {
+        "module": f"    return {await_}client.post(url, json=body)\n",
+        "local": (
+            f"    client = {creation}\n"
+            "    try:\n"
+            f"        return {await_}client.post(url, json=body)\n"
+            "    finally:\n"
+            f"        {await_}client.{'aclose' if asynchronous else 'close'}()\n"
+        ),
+        "context": (
+            f"    {'async ' if asynchronous else ''}with {creation} as client:\n"
+            f"        return {await_}client.post(url, json=body)\n"
+        ),
+    }
+    source = (
+        "import httpx\n"
+        "requests = []\n"
+        "def transport(request):\n"
+        "    requests.append(str(request.url))\n"
+        "    return httpx.Response(204)\n"
+        + (f"client = {creation}\n" if scope == "module" else "")
+        + f"{prefix}def http_post(ctx, url, body=None):\n"
+        + bodies[scope]
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    root, document = application(tmp_path, source=source)
+    original = (root / "app.py").read_bytes()
+    out = tmp_path / "draft"
+    report, _ = generate(root, document, out, [json.dumps(envelope())])
+    route = report["boundaries"][0]
+    assert route["kind"] == "httpx"
+    assert route["parameters"] == ["url"]
+    assert [effect["url_parameter"] for effect in route["effects"]] == ["url"]
+    assert (root / "app.py").read_bytes() == original
+    apply_draft(root, out)
+    run_application(
+        root,
+        "import asyncio, app\n"
+        "from agent_hooks import InterceptionBlocked\n"
+        "async def run():\n"
+        "    ctx = object()\n"
+        f"    assert ({await_}app.http_post(ctx, {ENDPOINT!r})).status_code == 204\n"
+        f"    try: {await_}app.http_post(ctx, {ENDPOINT + '/other'!r})\n"
+        "    except InterceptionBlocked as exc:\n"
+        "        assert exc.result.verdict.reason == 'destination_not_approved'\n"
+        "    else: raise AssertionError('POST was not blocked')\n"
+        f"    assert app.requests == [{ENDPOINT!r}]\n"
+        f"    assert ({await_}app.http_post(ctx, {ENDPOINT!r})).status_code == 204\n"
+        + (
+            f"    {await_}app.client.{'aclose' if asynchronous else 'close'}()\n"
+            if scope == "module"
+            else ""
+        )
+        + "asyncio.run(run())\n"
+        + f"assert app.requests == [{ENDPOINT!r}] * 2\n",
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("indent", ["    ", "\t"], ids=["spaces", "tabs"])
+def test_native_plain_python_guard_preserves_layout(tmp_path, asynchronous, indent):
+    requirement = "Transfer amounts must be numbers from 0 to 100 inclusive."
+    prefix, await_ = ("async ", "await ") if asynchronous else ("", "")
+    source = (
+        "completed = []\n"
+        f"{prefix}def transfer(ctx, amount):\n"
+        f'{indent}"""Transfer an amount."""\n'
+        f"{indent}completed.append(amount)\n"
+        f"{indent}return amount\n"
+    )
+    root, document = application(tmp_path, source=source)
+    document.write_text(requirement + "\n", encoding="utf-8")
+    response = envelope(target="app.py::transfer", requirement=requirement)
+    response["policy"]["name"] = "Bounded transfer"
+    response["bindings"][0]["tests"] = [
+        {"name": "zero", "arguments": {"amount": 0}, "decision": "allow"},
+        {"name": "limit", "arguments": {"amount": 100}, "decision": "allow"},
+        {"name": "over", "arguments": {"amount": 101}, "decision": "deny"},
+    ]
+    rule = response["policy"]["rules"][0]
+    response["policy"]["rules"] = [
+        {
+            **rule,
+            "reason": "invalid_amount",
+            "conditions": [rule["conditions"][0], condition],
+        }
+        for condition in (
+            "not is_number(input.policy_target.value.amount)",
+            "input.policy_target.value.amount < 0",
+            "input.policy_target.value.amount > 100",
+        )
+    ]
+    out = tmp_path / "draft"
+    report, _ = generate(root, document, out, [json.dumps(response)])
+    assert report["boundaries"][0]["kind"] == "function"
+    assert report["boundaries"][0]["parameters"] == ["amount"]
+    assert (root / "app.py").read_text(encoding="utf-8") == source
+    apply_draft(root, out)
+    run_application(
+        root,
+        "import asyncio, app\n"
+        "from agent_hooks import InterceptionBlocked\n"
+        "assert app.transfer.__doc__ == 'Transfer an amount.'\n"
+        "async def run():\n"
+        "    ctx = object()\n"
+        f"    assert ({await_}app.transfer(ctx, 0)) == 0\n"
+        "    for amount in (101, -1, '100', None, True):\n"
+        f"        try: {await_}app.transfer(ctx, amount)\n"
+        "        except InterceptionBlocked as exc:\n"
+        "            assert exc.result.verdict.reason == 'invalid_amount'\n"
+        "        else: raise AssertionError('invalid amount was not blocked')\n"
+        "        assert app.completed == [0]\n"
+        f"    assert ({await_}app.transfer(ctx, 100)) == 100\n"
+        "asyncio.run(run())\n"
+        "assert app.completed == [0, 100]\n",
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_tab_indented_docstring_only_function_keeps_docstring(tmp_path, asynchronous):
+    prefix = "async " if asynchronous else ""
+    await_ = "await " if asynchronous else ""
+    source = (
+        f"{prefix}def http_post(ctx, client, url):\n"
+        '\t"""Documentation without another body statement."""'
+    )
+    root, document = application(tmp_path, source=source)
+    out = tmp_path / "draft"
+    generate(root, document, out, [json.dumps(envelope())])
+    assert (root / "app.py").read_text(encoding="utf-8") == source
+    apply_draft(root, out)
+    run_application(
+        root,
+        "import asyncio, app\n"
+        "from agent_hooks import InterceptionBlocked\n"
+        "assert app.http_post.__doc__ == 'Documentation without another body statement.'\n"
+        "async def run():\n"
+        f"    assert ({await_}app.http_post(object(), object(), {ENDPOINT!r})) is None\n"
+        f"    try: {await_}app.http_post(object(), object(), {ENDPOINT + '/other'!r})\n"
+        "    except InterceptionBlocked: pass\n"
+        "    else: raise AssertionError('docstring-only function was not guarded')\n"
+        "asyncio.run(run())\n",
+    )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("docstring", ['"""Docs"""', '"""Docs\n    continue here."""'])
+def test_shared_docstring_line_is_reported_before_model_call(
+    tmp_path, asynchronous, docstring
+):
+    prefix = "async " if asynchronous else ""
+    source = f"{prefix}def http_post(ctx, client, url):\n    {docstring}; return url\n"
+    root, document = application(tmp_path, source=source)
+    model = StubLanguageModel([json.dumps(envelope())])
+    out = tmp_path / "draft"
+    report = scan(root, out, documents=[document], model=model)
+    assert model.prompts == []
+    assert report["boundaries"] == []
+    assert report["unsupported"] == [
+        {
+            "file": "app.py",
+            "function": "http_post",
+            "reason": "docstrings sharing a line with another statement are unsupported",
+        }
+    ]
+    assert (out / "coverage.json").is_file()
+    assert not (out / "changes.patch").exists()
+    assert (root / "app.py").read_text(encoding="utf-8") == source
 
 
 @pytest.mark.parametrize(

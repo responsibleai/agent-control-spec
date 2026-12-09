@@ -16,7 +16,10 @@ Only send source and documents to an endpoint approved to receive them.
   reported, not represented as downstream HTTP enforcement.
 
 Nested functions, methods, one-line bodies, duplicate definitions, and
-global/nonlocal rebinding are unsupported. Discovery is bounded to 128 Python
+global/nonlocal rebinding are unsupported. Docstrings that share their final line
+with another statement are reported as unsupported before model authoring.
+Space- and tab-indented bodies retain their original indentation and docstrings.
+Discovery is bounded to 128 Python
 files / 128 KB total, 64 KB per file, and 64 candidates; requirements are limited
 to 16 documents / 32 KB total. Symlink/junction paths and existing output
 directories are rejected. Static HTTPX names are assumed not monkey-patched.
@@ -98,15 +101,18 @@ uv pip check --python .scan-tests/bin/python
 .scan-tests/bin/python -I -m pytest generator -o pythonpath=
 .scan-tests/bin/python -I generator/examples/payments_agent.py
 .scan-tests/bin/python -I -m pytest generator/scan/tests/test_plain_httpx.py \
-  -o pythonpath= -k native_httpx_guard -v
+  -o pythonpath= -k "native_httpx_guard or native_plain_python_guard" -v
 ```
 
 On Windows use `.scan-tests\Scripts\python.exe` instead of
 `.scan-tests/bin/python` and pass the two wheel filenames explicitly.
-The controlled example is the parametrized HTTPX fixture test: it executes only
-its own emitted application using real sync/async clients and `MockTransport`.
-It checks allow, denial without a request, allow after denial, opaque arguments,
-named field access, and repair. No model credentials, public application
+The controlled examples execute only their own emitted applications. HTTPX cases
+use real sync/async clients and `MockTransport`, covering annotated parameters,
+module clients, local assignments, and context-managed clients. Plain Python
+cases enforce numeric limits with space/tab indentation and preserved docstrings.
+They check allow, denial without a body effect, and allow after denial; the
+annotated-client cases also check opaque arguments, named field access, and
+repair. No model credentials, public application
 download, or remote HTTP service are needed. Missing native/HTTPX dependencies
 are failures, not skipped advertised guard tests.
 
