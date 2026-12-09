@@ -23,6 +23,14 @@ dependencies = [
   "pyyaml>=6.0",
 ]
 
+[project.optional-dependencies]
+scan-tests = [
+  "pytest==9.1.1",
+  "httpx==0.28.1",
+  "agent-control-spec==0.4.0b2",
+  "agent-hooks-sdk==0.1.0b3",
+]
+
 [project.urls]
 Repository = "https://github.com/responsibleai/agent-control-spec"
 
@@ -30,7 +38,8 @@ Repository = "https://github.com/responsibleai/agent-control-spec"
 acs-policy-gen = "agent_control_spec_generator.cli:main"
 
 [tool.setuptools]
-packages = ["agent_control_spec_generator"]
+packages = ["agent_control_spec_generator", "agent_control_spec_generator.scan"]
+package-dir = { "agent_control_spec_generator.scan" = "scan" }
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
