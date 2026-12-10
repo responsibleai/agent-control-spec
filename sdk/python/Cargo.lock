@@ -40,7 +40,7 @@ dependencies = [
 [[package]]
 name = "agent-hooks-sdk"
 version = "0.1.0-beta.4"
-source = "git+https://github.com/responsibleai/agent-hooks.git?rev=e49d427538a014ee6412806e6f7d78af7b0d4825#e49d427538a014ee6412806e6f7d78af7b0d4825"
+source = "git+https://github.com/responsibleai/agent-hooks.git?rev=f01aaad4cb7f3b27f4656d352a7996547bc3d836#f01aaad4cb7f3b27f4656d352a7996547bc3d836"
 dependencies = [
  "async-trait",
  "futures-util",
