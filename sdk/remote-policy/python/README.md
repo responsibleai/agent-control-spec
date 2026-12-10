@@ -367,6 +367,24 @@ registers it for you. Importing the package or registering the factory does not
 import Azure SDKs until Azure credential acquisition is needed. Azure SDKs are
 optional, not a fallback for custom providers.
 
+### Internal hybrid evaluator
+
+The private `_hybrid` module evaluates one explicit mode per call. Hosted mode
+checks the October Unified Moderate receipt before returning its verdict. A
+Foundry request uses the selected policy's full resource ID, exact revision
+and semantic digest. Named requests can pin a full policy ID; use the stable
+`service://aacs/policies/<name>` ID to pin a built-in. Errors never switch modes.
+
+Local mode requires both a cached snapshot and an independent, trusted
+`stored_revisions` mapping from its strong document ETag to a
+`StoredPolicyRevision(policy_resource_id, revision, semantic_digest)`. The host
+must obtain this association from the policy publisher when importing the
+artifact. Neither the cache's lease revision nor its ETag is an ARM revision.
+Do not derive the association from the evaluation request or authored manifest.
+`PinnedPolicyRef.from_snapshot` reads this same mapping. A refreshed document
+without a matching entry fails closed. Local mode evaluates only that snapshot;
+it does not reproduce additional policies the hosted profile may apply.
+
 ## Development and isolation checks
 
 From the repository root, after installing the parent-managed development lock
