@@ -5,7 +5,10 @@
 // interceptor registers cleanly with an agent-hooks emitter.
 
 using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using AgentHooks;
 using Xunit;
 
@@ -183,6 +186,55 @@ public sealed class AcsInterceptorTests
         finally
         {
             Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CancellationDuringContextSerializationSkipsEvaluation()
+    {
+        var dir = Directory.CreateTempSubdirectory("acs-cancel-snapshot").FullName;
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var calls = 0;
+            using var interceptor = AcsHostInterceptor.FromPath(
+                WriteBlockingManifest(dir),
+                policy: _ =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return """{"decision":"allow"}""";
+                },
+                maxConcurrency: 1);
+
+            var options = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+            options.Converters.Add(new CancelOnWriteConverter(cts));
+            var ctx = Builder().Input("cancelled");
+            ctx.Json["input"]!["content"] = JsonValue.Create(
+                "cancelled", (JsonTypeInfo<string>)options.GetTypeInfo(typeof(string)));
+            Assert.False(cts.IsCancellationRequested);
+
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => interceptor.InterceptAsync(ctx, cts.Token).AsTask());
+
+            Assert.Equal(cts.Token, cancelled.CancellationToken);
+            Assert.Equal(Decision.Allow, (await interceptor.InterceptAsync(Builder().Input("next"))).Decision);
+            Assert.Equal(1, Volatile.Read(ref calls));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class CancelOnWriteConverter(CancellationTokenSource cts) : JsonConverter<string>
+    {
+        public override string Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+        {
+            cts.Cancel();
+            writer.WriteStringValue(value);
         }
     }
 
