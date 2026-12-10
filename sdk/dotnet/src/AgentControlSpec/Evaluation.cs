@@ -76,6 +76,7 @@ internal sealed class Evaluation
         // Serialize on the caller's thread so a context that cannot be
         // serialized fails here, before any thread is taken.
         var json = context.Json.ToJsonString();
+        ct.ThrowIfCancellationRequested();
 
         // Admission is a counter, not a queue: a call past the cap is
         // denied at once with the reason spec/reserved-reasons.json
@@ -92,9 +93,9 @@ internal sealed class Evaluation
         // A thread of its own, not a pool thread: an abandoned call blocks
         // until its dispatchers return, and enough of them on the shared
         // pool would starve the continuation that fails closed on the
-        // deadline. The token is deliberately not passed to the task; a
-        // token there only stops a queued item from starting, and the
-        // wait below is where cancellation takes effect. Native.Intercept
+        // deadline. Do not pass the token to the task scheduler: the
+        // delegate must run to release its slot even if cancellation
+        // prevents it from calling native code. Native.Intercept
         // holds a DangerousAddRef for the whole call, so a Dispose that
         // races the abandoned call leaves the free to the call's own
         // release. Capacity returns before the task completes, so a
@@ -107,6 +108,7 @@ internal sealed class Evaluation
                 {
                     try
                     {
+                        ct.ThrowIfCancellationRequested();
                         return Native.Intercept(_handle, json);
                     }
                     finally
