@@ -70,9 +70,11 @@ with no annotators makes no network call.
 
 The typed `IInterceptor` methods (`OnInputAsync`, `OnPreToolCallAsync`, …)
 and `IHookInterceptor.InterceptAsync` run the engine on a thread of their
-own, so the emitter's timeout can fire while waiting; cancelling the token
-ends the wait, not the engine call, which keeps its thread until every
-dispatcher returns.
+own, so the emitter's timeout can fire while waiting. If cancellation is
+observed before native evaluation starts, ACS skips that evaluation. Once
+the engine call starts, cancellation ends the wait, not the engine call,
+and the call keeps its concurrency slot and thread until every dispatcher
+returns.
 
 ## Install
 
