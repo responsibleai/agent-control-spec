@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import replace
 from typing import Any, cast
 
 import agent_control_spec_remote_policy as public_pkg
@@ -18,6 +20,7 @@ from agent_control_spec_remote_policy import (
     PolicySnapshot,
     PolicyUnavailable,
     PolicyUsageError,
+    PolicyValidationError,
     PollerConfig,
     RemotePolicyClient,
 )
@@ -33,6 +36,7 @@ from agent_control_spec_remote_policy._hybrid import (
     LocalPolicyStore,
     PinnedPolicyRef,
     PolicyRevisionMismatchError,
+    StoredPolicyRevision,
     SubscriptionKeyCredential,
     compute_request_binding_digest,
 )
@@ -57,6 +61,19 @@ PRODUCER_ID = (
 SEMANTIC_DIGEST = "sha256:" + "5" * 64
 ARTIFACT_DIGEST = "sha256:" + "6" * 64
 TARGET_INCARNATION = "11111111-2222-3333-4444-555555555555"
+ARM_REVISION = '"release+42&v=1"'
+
+
+def _stored(snapshot: PolicySnapshot) -> dict[str, StoredPolicyRevision]:
+    return {
+        snapshot.etag: StoredPolicyRevision(
+            POLICY_RESOURCE_ID, ARM_REVISION, SEMANTIC_DIGEST
+        )
+    }
+
+
+def _pin(snapshot: PolicySnapshot) -> PinnedPolicyRef:
+    return PinnedPolicyRef.from_snapshot(snapshot, stored_revisions=_stored(snapshot))
 
 
 class StaticBearerProvider:
@@ -245,10 +262,7 @@ def test_request_binding_digest_matches_merged_typespec_golden_examples() -> Non
     )
 
 
-@pytest.mark.parametrize("revision_field", ["etag", "revision"])
-def test_local_and_hosted_allow_deny_parity_for_pinned_named_policy(
-    revision_field: str,
-) -> None:
+def test_local_and_hosted_allow_deny_parity_for_pinned_named_policy() -> None:
     async def scenario() -> None:
         clock = FakeClock()
         config = _make_store_config()
@@ -261,10 +275,7 @@ def test_local_and_hosted_allow_deny_parity_for_pinned_named_policy(
             poller_factory=lambda cfg, src: PolicyPoller(cfg, src, clock=clock),
         ) as store:
             snapshot = store.get_policy("agent0")
-            pin = PinnedPolicyRef.from_snapshot(
-                snapshot,
-                revision_field=cast(Any, revision_field),
-            )
+            pin = _pin(snapshot)
             transport = _regorus_backed_transport(
                 snapshot,
                 returned_revision=pin.expected_revision,
@@ -276,7 +287,7 @@ def test_local_and_hosted_allow_deny_parity_for_pinned_named_policy(
                 transport=transport,
             )
             async with HybridPolicyEvaluator(
-                local_store=store, hosted=hosted
+                local_store=store, stored_revisions=_stored(snapshot), hosted=hosted
             ) as evaluator:
                 for amount, expected_decision, expected_reason in (
                     (50, Decision.ALLOW, "within_limit"),
@@ -307,7 +318,9 @@ def test_local_and_hosted_allow_deny_parity_for_pinned_named_policy(
                         == hosted_result.verdict.to_wire()
                     )
                     assert (
-                        local_result.policy_id == hosted_result.policy_id == "refunds"
+                        local_result.policy_id
+                        == hosted_result.policy_id
+                        == POLICY_RESOURCE_ID
                     )
                     assert (
                         local_result.policy_revision
@@ -326,12 +339,35 @@ def test_local_and_hosted_allow_deny_parity_for_pinned_named_policy(
             assert request.url.path == UNIFIED_MODERATE_PATH
             assert dict(request.url.params) == {
                 "api-version": UNIFIED_MODERATE_API_VERSION,
-                "policyId": "refunds",
+                "policyId": POLICY_RESOURCE_ID,
             }
             assert request.headers["authorization"] == "Bearer entra-token-123"
             assert request.headers["content-type"] == "application/json"
 
     asyncio.run(scenario())
+
+
+def test_request_binding_uses_binary64_and_utf16_order_without_rewriting_strings() -> (
+    None
+):
+    context: dict[str, JsonValue] = {
+        "\ue000": [-0.0, 1e-7, 1e-6, 1e20, 1e21, 1000000000000000100.0],
+        "😀": [2**53 + 1, 2**63 - 1, 10**30, "\t\u0001/ é e\u0301 "],
+    }
+    # Independent canonical UTF-8 bytes, including an escaped control character
+    # and two distinct Unicode normalization forms.
+    canonical = (
+        '{"apiVersion":"2026-10-15-preview","context":'
+        '{"😀":[9007199254740992,9223372036854776000,1e+30,"\\t\\u0001/ é e\u0301 "],'
+        '"\ue000":[0,1e-7,0.000001,100000000000000000000,1e+21,1000000000000000100]},'
+        '"selectors":{"policyId":"refunds"}}'
+    )
+    assert compute_request_binding_digest(context, {"policyId": "refunds"}) == (
+        "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+    )
+    for invalid in ("\ud800", float("inf"), 10**400):
+        with pytest.raises(ValueError):
+            compute_request_binding_digest({"x": invalid}, {})
 
 
 def test_foundry_project_profile_and_subscription_key_auth() -> None:
@@ -351,8 +387,7 @@ def test_foundry_project_profile_and_subscription_key_auth() -> None:
             snapshot = store.get_policy("agent0")
             pin = PinnedPolicyRef.from_snapshot(
                 snapshot,
-                policy_id=POLICY_RESOURCE_ID,
-                expected_semantic_digest=SEMANTIC_DIGEST,
+                stored_revisions=_stored(snapshot),
                 target_resource_id=PROJECT_ID,
             )
             transport = _regorus_backed_transport(
@@ -365,12 +400,12 @@ def test_foundry_project_profile_and_subscription_key_auth() -> None:
                 semantic_digest=SEMANTIC_DIGEST,
             )
             hosted = HostedUnifiedModerateConfig(
-                endpoint=ENDPOINT,
+                endpoint=ENDPOINT + "/",
                 credential=cred,
                 transport=transport,
             )
             async with HybridPolicyEvaluator(
-                local_store=store, hosted=hosted
+                local_store=store, stored_revisions=_stored(snapshot), hosted=hosted
             ) as evaluator:
                 ctx = _refund_context(75)
                 local_result = await evaluator.evaluate(
@@ -387,6 +422,7 @@ def test_foundry_project_profile_and_subscription_key_auth() -> None:
                 assert hosted_result.receipt.target_incarnation == TARGET_INCARNATION
 
         assert len(requests) == 1
+        assert requests[0].url.path == UNIFIED_MODERATE_PATH
         assert dict(requests[0].url.params) == {
             "api-version": UNIFIED_MODERATE_API_VERSION,
             "targetResourceId": PROJECT_ID,
@@ -405,8 +441,8 @@ def _mutate_different_revision(_snap: PolicySnapshot, body: dict[str, Any]) -> N
     _set_primary(body, policyRevision="rev-B")
 
 
-def _mutate_unquoted_etag(snap: PolicySnapshot, body: dict[str, Any]) -> None:
-    _set_primary(body, policyRevision=snap.etag.strip('"'))
+def _mutate_unquoted_etag(_snap: PolicySnapshot, body: dict[str, Any]) -> None:
+    _set_primary(body, policyRevision=ARM_REVISION.strip('"'))
 
 
 def _mutate_missing_revision(_snap: PolicySnapshot, body: dict[str, Any]) -> None:
@@ -437,18 +473,18 @@ def _mutate_missing_primary_layer(_snap: PolicySnapshot, body: dict[str, Any]) -
     )
 
 
-def _mutate_suffix_collision(snap: PolicySnapshot, body: dict[str, Any]) -> None:
+def _mutate_suffix_collision(_snap: PolicySnapshot, body: dict[str, Any]) -> None:
     _set_primary(
         body,
         policyResourceId=f"{ACCOUNT_ID}/raiPolicies/other-refunds",
-        policyRevision=snap.etag,
+        policyRevision=ARM_REVISION,
     )
 
 
-def _mutate_semantic_digest(snap: PolicySnapshot, body: dict[str, Any]) -> None:
+def _mutate_semantic_digest(_snap: PolicySnapshot, body: dict[str, Any]) -> None:
     _set_primary(
         body,
-        policyRevision=snap.etag,
+        policyRevision=ARM_REVISION,
         policySemanticDigest="sha256:" + "9" * 64,
     )
 
@@ -459,6 +495,10 @@ def _make_connect_error(request: httpx.Request) -> Exception:
 
 def _make_read_timeout(request: httpx.Request) -> Exception:
     return httpx.ReadTimeout("timed out", request=request)
+
+
+def _make_provider_transport_error(request: httpx.Request) -> Exception:
+    return RuntimeError(request.headers["authorization"])
 
 
 def _tamper_request_binding(body: dict[str, Any]) -> None:
@@ -518,9 +558,7 @@ def test_hosted_revision_mismatch_and_missing_revision_fail_closed(
         ) as store:
             spy_store = SpyLocalStore(store)
             snapshot = store.get_policy("agent0")
-            pin = PinnedPolicyRef.from_snapshot(
-                snapshot, expected_semantic_digest=SEMANTIC_DIGEST
-            )
+            pin = _pin(snapshot)
 
             def handler(request: httpx.Request) -> httpx.Response:
                 ctx = json.loads(request.content.decode("utf-8"))
@@ -582,7 +620,7 @@ def test_hosted_409_revision_conflict_raises_mismatch_without_fallback(
         ) as store:
             spy_store = SpyLocalStore(store)
             snapshot = store.get_policy("agent0")
-            pin = PinnedPolicyRef.from_snapshot(snapshot)
+            pin = _pin(snapshot)
 
             def handler(_request: httpx.Request) -> httpx.Response:
                 return httpx.Response(
@@ -594,7 +632,7 @@ def test_hosted_409_revision_conflict_raises_mismatch_without_fallback(
                     json={
                         "error": {
                             "code": error_code,
-                            "message": "Pinned revision no longer matches.",
+                            "message": _request.headers["authorization"],
                             "target": "selectedPolicyRevision",
                         }
                     },
@@ -616,6 +654,7 @@ def test_hosted_409_revision_conflict_raises_mismatch_without_fallback(
                         context=_refund_context(25),
                     )
                 assert exc_info.value.error_code == error_code
+                assert "test-bearer-token" not in str(exc_info.value)
                 assert spy_store.get_policy_calls == 0
 
     asyncio.run(scenario())
@@ -648,7 +687,7 @@ def test_hosted_http_errors_never_fall_back_to_local(
         ) as store:
             spy_store = SpyLocalStore(store)
             snapshot = store.get_policy("agent0")
-            pin = PinnedPolicyRef.from_snapshot(snapshot)
+            pin = _pin(snapshot)
 
             def handler(_request: httpx.Request) -> httpx.Response:
                 return httpx.Response(
@@ -657,7 +696,12 @@ def test_hosted_http_errors_never_fall_back_to_local(
                         "Content-Type": "application/json",
                         "x-ms-error-code": error_code,
                     },
-                    json={"error": {"code": error_code, "message": "failed"}},
+                    json={
+                        "error": {
+                            "code": error_code,
+                            "message": _request.headers["authorization"],
+                        }
+                    },
                 )
 
             hosted = HostedUnifiedModerateConfig(
@@ -677,6 +721,7 @@ def test_hosted_http_errors_never_fall_back_to_local(
                     )
                 assert exc_info.value.status_code == status_code
                 assert exc_info.value.error_code == error_code
+                assert "test-bearer-token" not in str(exc_info.value)
                 assert spy_store.get_policy_calls == 0
 
     asyncio.run(scenario())
@@ -687,6 +732,7 @@ def test_hosted_http_errors_never_fall_back_to_local(
     [
         (_make_connect_error, "transport"),
         (_make_read_timeout, "timeout"),
+        (_make_provider_transport_error, "transport"),
     ],
 )
 def test_hosted_transport_errors_never_fall_back_to_local(
@@ -705,7 +751,7 @@ def test_hosted_transport_errors_never_fall_back_to_local(
         ) as store:
             spy_store = SpyLocalStore(store)
             snapshot = store.get_policy("agent0")
-            pin = PinnedPolicyRef.from_snapshot(snapshot)
+            pin = _pin(snapshot)
 
             def handler(request: httpx.Request) -> httpx.Response:
                 raise exception_factory(request)
@@ -726,24 +772,46 @@ def test_hosted_transport_errors_never_fall_back_to_local(
                         context=_refund_context(25),
                     )
                 assert exc_info.value.error_code == expected_code
+                assert "test-bearer-token" not in str(exc_info.value)
                 assert spy_store.get_policy_calls == 0
 
     asyncio.run(scenario())
 
 
+_INVALID_ENVELOPES: list[Callable[[dict[str, Any]], None]] = [
+    _tamper_request_binding,
+    _tamper_intervention_point,
+    _tamper_extra_root,
+    _tamper_missing_receipt,
+    lambda b: b["verdict"].update(decision="test-bearer-token"),
+    lambda b: b["verdict"].update(reason="host_error:failure"),
+    lambda b: b["verdict"].update(result_labels=False),
+    lambda b: _set_primary(b, decision="deny"),
+    lambda b: b["extensions"]["aacs"]["receipt"].update(selectedPolicy={}),
+    lambda b: b["extensions"]["aacs"]["receipt"]["evaluatedPolicyLayers"].append(
+        {
+            **b["extensions"]["aacs"]["receipt"]["evaluatedPolicyLayers"][0],
+            "kind": "requiredPolicy",
+            "policyRevision": "different",
+        }
+    ),
+]
+
+
 @pytest.mark.parametrize(
     "tamper",
-    [
-        _tamper_request_binding,
-        _tamper_intervention_point,
-        _tamper_extra_root,
-        _tamper_missing_receipt,
-    ],
+    _INVALID_ENVELOPES,
     ids=[
         "tampered-request-binding",
         "mismatched-intervention-point",
         "extra-root-member",
         "missing-receipt",
+        "unknown-verdict",
+        "host-reserved-reason",
+        "malformed-labels",
+        "contradictory-allow",
+        "unexpected-selected-policy",
+        "same-resource-conflicting-revisions",
     ],
 )
 def test_hosted_invalid_envelope_fails_closed_without_fallback(
@@ -761,7 +829,7 @@ def test_hosted_invalid_envelope_fails_closed_without_fallback(
         ) as store:
             spy_store = SpyLocalStore(store)
             snapshot = store.get_policy("agent0")
-            pin = PinnedPolicyRef.from_snapshot(snapshot)
+            pin = _pin(snapshot)
 
             def handler(request: httpx.Request) -> httpx.Response:
                 ctx = json.loads(request.content.decode("utf-8"))
@@ -789,7 +857,7 @@ def test_hosted_invalid_envelope_fails_closed_without_fallback(
             async with HybridPolicyEvaluator(
                 local_store=spy_store, hosted=hosted
             ) as evaluator:
-                with pytest.raises(HostedEvaluationError):
+                with pytest.raises(HostedEvaluationError) as caught:
                     await evaluator.evaluate(
                         mode=EvaluationMode.HOSTED,
                         policy=pin,
@@ -797,6 +865,7 @@ def test_hosted_invalid_envelope_fails_closed_without_fallback(
                         context=_refund_context(25),
                     )
                 assert spy_store.get_policy_calls == 0
+                assert "test-bearer-token" not in str(caught.value)
 
     asyncio.run(scenario())
 
@@ -819,7 +888,30 @@ def test_local_failures_and_revision_drift_never_fall_back_to_hosted() -> None:
             poller_factory=lambda cfg, src: PolicyPoller(cfg, src, clock=clock),
         ) as store:
             snap_v1 = store.get_policy("agent0")
-            pin_v1 = PinnedPolicyRef.from_snapshot(snap_v1)
+            pin_v1 = _pin(snap_v1)
+            with pytest.raises(PolicyValidationError):
+                PinnedPolicyRef.from_snapshot(snap_v1, stored_revisions={})
+            async with HybridPolicyEvaluator(
+                local_store=store, stored_revisions=_stored(snap_v1)
+            ) as local:
+                for bad_pin in (
+                    replace(pin_v1, expected_revision=snap_v1.etag),
+                    replace(pin_v1, expected_revision=str(snap_v1.revision)),
+                    replace(
+                        pin_v1,
+                        policy_id=POLICY_RESOURCE_ID.replace(
+                            "example-account", "another-account"
+                        ),
+                    ),
+                    replace(pin_v1, expected_semantic_digest="sha256:" + "a" * 64),
+                ):
+                    with pytest.raises(PolicyRevisionMismatchError):
+                        await local.evaluate(
+                            mode="local",
+                            policy=bad_pin,
+                            point="pre_tool_call",
+                            context=_refund_context(25),
+                        )
             source.responses["agent0"] = reply(document(config.agents[0], revision=2))
             await store.refresh("agent0")
 
@@ -829,7 +921,7 @@ def test_local_failures_and_revision_drift_never_fall_back_to_hosted() -> None:
                 transport=httpx.MockTransport(handler),
             )
             async with HybridPolicyEvaluator(
-                local_store=store, hosted=hosted
+                local_store=store, stored_revisions=_stored(snap_v1), hosted=hosted
             ) as evaluator:
                 with pytest.raises(PolicyRevisionMismatchError):
                     await evaluator.evaluate(
@@ -872,7 +964,7 @@ def test_unconfigured_mode_raises_usage_error_without_fallback() -> None:
             poller_factory=lambda cfg, src: PolicyPoller(cfg, src, clock=clock),
         ) as store:
             spy_store = SpyLocalStore(store)
-            pin = PinnedPolicyRef.from_snapshot(store.get_policy("agent0"))
+            pin = _pin(store.get_policy("agent0"))
 
             async with HybridPolicyEvaluator(local_store=spy_store) as local_only:
                 with pytest.raises(PolicyUsageError):
@@ -924,7 +1016,7 @@ def test_invalid_or_missing_mode_is_rejected(bad_mode: object) -> None:
             poller_factory=lambda cfg, src: PolicyPoller(cfg, src, clock=clock),
         ) as store:
             spy_store = SpyLocalStore(store)
-            pin = PinnedPolicyRef.from_snapshot(store.get_policy("agent0"))
+            pin = _pin(store.get_policy("agent0"))
             hosted = HostedUnifiedModerateConfig(
                 endpoint=ENDPOINT,
                 credential=StaticBearerProvider(),
@@ -959,6 +1051,178 @@ def test_invalid_or_missing_mode_is_rejected(bad_mode: object) -> None:
 def test_internal_hybrid_module_is_not_exported_publicly() -> None:
     assert "HybridPolicyEvaluator" not in public_pkg.__all__
     assert not hasattr(public_pkg, "HybridPolicyEvaluator")
+
+
+@pytest.mark.parametrize("status", [200, 409])
+def test_hosted_rejects_encoded_stream_before_reading(status: int) -> None:
+    class UnreadStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            pytest.fail("encoded body must not be read")
+            yield b""
+
+    async def scenario() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                status, headers={"Content-Encoding": "gzip"}, stream=UnreadStream()
+            )
+
+        hosted = HostedUnifiedModerateConfig(
+            ENDPOINT, StaticBearerProvider(), transport=httpx.MockTransport(handler)
+        )
+        async with HybridPolicyEvaluator(hosted=hosted) as evaluator:
+            with pytest.raises(HostedEvaluationError, match="Content-Encoding"):
+                await evaluator.evaluate(
+                    mode="hosted",
+                    policy=PinnedPolicyRef("refunds", ARM_REVISION),
+                    point="pre_tool_call",
+                    context=_refund_context(25),
+                )
+
+    asyncio.run(scenario())
+
+
+def test_hosted_rejects_selector_in_body_before_sending() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("unexpected request")
+
+    async def scenario() -> None:
+        hosted = HostedUnifiedModerateConfig(
+            ENDPOINT, StaticBearerProvider(), transport=httpx.MockTransport(handler)
+        )
+        async with HybridPolicyEvaluator(hosted=hosted) as evaluator:
+            for key in (
+                "policyId",
+                "targetResourceId",
+                "selectedPolicyRevision",
+                "developerPolicyId",
+            ):
+                with pytest.raises(PolicyValidationError):
+                    await evaluator.evaluate(
+                        mode="hosted",
+                        policy=PinnedPolicyRef("refunds", ARM_REVISION),
+                        point="pre_tool_call",
+                        context={**_refund_context(25), key: "ignored"},
+                    )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("delimiter", ["?", "#"])
+def test_endpoint_rejects_empty_query_and_fragment(delimiter: str) -> None:
+    with pytest.raises(PolicyValidationError):
+        HostedUnifiedModerateConfig(ENDPOINT + delimiter, StaticBearerProvider())
+
+
+@pytest.mark.parametrize(
+    "policy_id,kind",
+    [("service://aacs/policies/refunds", "builtIn"), ("refunds", "namedPolicy")],
+)
+def test_named_profile_pins_primary_identity_and_composes_required_deny(
+    policy_id: str, kind: str
+) -> None:
+    async def scenario() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.params["policyId"] == "refunds"
+            body = _build_hosted_envelope(
+                context=json.loads(request.content),
+                selectors={"policyId": "refunds"},
+                verdict_wire={"decision": "deny"},
+                policy_revision=ARM_REVISION,
+                policy_resource_id=policy_id
+                if kind == "builtIn"
+                else POLICY_RESOURCE_ID,
+                layer_kind=kind,
+            )
+            layer = body["extensions"]["aacs"]["receipt"]["evaluatedPolicyLayers"][0]
+            body["extensions"]["aacs"]["receipt"]["evaluatedPolicyLayers"].append(
+                {
+                    **layer,
+                    "kind": "requiredPolicy",
+                    "policyResourceId": ACCOUNT_ID + "/raiPolicies/admin",
+                }
+            )
+            layer["decision"] = "allow"
+            return httpx.Response(200, json=body)
+
+        hosted = HostedUnifiedModerateConfig(
+            ENDPOINT, StaticBearerProvider(), transport=httpx.MockTransport(handler)
+        )
+        async with HybridPolicyEvaluator(hosted=hosted) as evaluator:
+            result = await evaluator.evaluate(
+                mode="hosted",
+                policy=PinnedPolicyRef(policy_id, ARM_REVISION),
+                point="pre_tool_call",
+                context=_refund_context(25),
+            )
+            assert not result.allowed
+
+    asyncio.run(scenario())
+
+
+def test_hosted_rejects_unresolvable_transform() -> None:
+    async def scenario() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json=_build_hosted_envelope(
+                    context=json.loads(request.content),
+                    selectors={"policyId": "refunds"},
+                    policy_revision=ARM_REVISION,
+                    verdict_wire={
+                        "decision": "transform",
+                        "transform": {"path": "$target.missing.deep", "value": 1},
+                    },
+                ),
+            )
+
+        hosted = HostedUnifiedModerateConfig(
+            ENDPOINT, StaticBearerProvider(), transport=httpx.MockTransport(handler)
+        )
+        async with HybridPolicyEvaluator(hosted=hosted) as evaluator:
+            with pytest.raises(HostedEvaluationError, match="transform"):
+                await evaluator.evaluate(
+                    mode="hosted",
+                    policy=PinnedPolicyRef("refunds", ARM_REVISION),
+                    point="pre_tool_call",
+                    context=_refund_context(25),
+                )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "stall", [False, True], ids=["unannounced-oversize", "total-timeout"]
+)
+def test_hosted_bounds_identity_stream(stall: bool) -> None:
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            if stall:
+                await asyncio.Event().wait()
+            for _ in range(17):
+                yield bytes(65536)
+
+    async def scenario() -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, headers={"Content-Type": "application/json"}, stream=Stream()
+            )
+
+        hosted = HostedUnifiedModerateConfig(
+            ENDPOINT, StaticBearerProvider(), transport=httpx.MockTransport(handler)
+        )
+        async with HybridPolicyEvaluator(hosted=hosted) as evaluator:
+            with pytest.raises(
+                HostedEvaluationError, match="timed out" if stall else "1 MiB"
+            ):
+                await evaluator.evaluate(
+                    mode="hosted",
+                    policy=PinnedPolicyRef("refunds", ARM_REVISION),
+                    point="pre_tool_call",
+                    context=_refund_context(25),
+                    timeout_seconds=0.1 if stall else 1,
+                )
+
+    asyncio.run(scenario())
 
 
 def _set_primary(payload: dict[str, Any], **updates: object) -> None:

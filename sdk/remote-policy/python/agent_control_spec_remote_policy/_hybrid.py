@@ -33,6 +33,7 @@ from typing import Final, Literal, Protocol, Self, TypeGuard, cast, runtime_chec
 
 import httpx
 from agent_hooks import Decision, Verdict, canonical_json
+from agent_hooks import _core as _hooks_core
 
 from .auth import (
     AuthenticationRequest,
@@ -115,7 +116,7 @@ _REVISION_MISMATCH_ERROR_CODES: Final[frozenset[str]] = frozenset(
 )
 
 _AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
-_POLICY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_POLICY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _ARM_POLICY_ID_RE = re.compile(
@@ -128,8 +129,11 @@ _ARM_PROJECT_ID_RE = re.compile(
     r"Microsoft\.CognitiveServices/accounts/([^/]+)/projects/([^/]+)$",
     re.IGNORECASE,
 )
-_SERVICE_BUILTIN_POLICY_RE = re.compile(r"^service://aacs/policies/([^/]+)$")
+_SERVICE_BUILTIN_POLICY_RE = re.compile(
+    r"^service://aacs/policies/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})$"
+)
 _API_KEY_RE = re.compile(r"^[\x21-\x7e]{1,16384}$")
+_ARM_CASE = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _TRANSFORM_PATH_RE = re.compile(r"^\$(?:target|policy_target)(?:\.|\[|$)")
 
 
@@ -149,9 +153,7 @@ class InvalidEvaluationModeError(HybridEvaluationError, ValueError):
 
     def __init__(self, mode: object) -> None:
         self.mode = mode
-        super().__init__(
-            f"Invalid evaluation mode {mode!r}; expected 'local' or 'hosted'"
-        )
+        super().__init__("Invalid evaluation mode; expected 'local' or 'hosted'")
 
 
 class PolicyRevisionMismatchError(HybridEvaluationError):
@@ -243,13 +245,35 @@ def _is_list(value: object) -> TypeGuard[list[object]]:
 def _has_control_or_edge_space(value: str) -> bool:
     if not value or value != value.strip():
         return True
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+    return any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or 0xD800 <= ord(ch) <= 0xDFFF
+        for ch in value
+    )
+
+
+def _canonical_arm_path(value: str) -> bool:
+    parts = value.split("/")
+    return (
+        len(value) <= 1024
+        and len(parts) >= 3
+        and parts[0] == ""
+        and parts[1].translate(_ARM_CASE) == "subscriptions"
+        and _UUID_RE.fullmatch(parts[2].translate(_ARM_CASE)) is not None
+        and not any(part in {"", ".", ".."} for part in parts[1:])
+        and not _has_control_or_edge_space(value)
+        and not any(ch.isspace() or ch in "%?#\\" for ch in value)
+    )
 
 
 def _extract_policy_name(policy_id: str) -> str | None:
     arm = _ARM_POLICY_ID_RE.fullmatch(policy_id)
     if arm is not None:
-        return arm.group(4)
+        name = arm.group(4)
+        return (
+            name
+            if _canonical_arm_path(policy_id) and _POLICY_NAME_RE.fullmatch(name)
+            else None
+        )
     builtin = _SERVICE_BUILTIN_POLICY_RE.fullmatch(policy_id)
     if builtin is not None:
         return builtin.group(1)
@@ -262,33 +286,22 @@ def _policy_resource_matches(expected_policy_id: str, actual_resource_id: str) -
     if not actual_resource_id or _has_control_or_edge_space(actual_resource_id):
         return False
     if expected_policy_id.startswith("/"):
-        return (
-            _ARM_POLICY_ID_RE.fullmatch(actual_resource_id) is not None
-            and actual_resource_id.casefold() == expected_policy_id.casefold()
+        return actual_resource_id.translate(_ARM_CASE) == expected_policy_id.translate(
+            _ARM_CASE
         )
     if expected_policy_id.startswith("service://"):
         return actual_resource_id == expected_policy_id
-    if actual_resource_id == expected_policy_id:
-        return True
-    actual_name = _extract_policy_name(actual_resource_id)
-    return actual_name == expected_policy_id
-
-
-def _policy_matches_local_snapshot(
-    expected_policy_id: str, local_policy_id: str
-) -> bool:
-    if expected_policy_id == local_policy_id:
-        return True
-    extracted = _extract_policy_name(expected_policy_id)
-    return extracted is not None and extracted == local_policy_id
+    return (
+        actual_resource_id.startswith(("/", "service://"))
+        and _extract_policy_name(actual_resource_id) == expected_policy_id
+    )
 
 
 def _validate_timeout(value: object, *, maximum: float) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or not 0 < float(value) <= maximum
+        or not 0 < value <= maximum
     ):
         raise PolicyValidationError("config")
     return float(value)
@@ -328,8 +341,6 @@ def _validate_json_value(value: object, *, max_depth: int, depth: int = 0) -> Js
             raise ValueError("Invalid UTF-8 string") from None
         return value
     if isinstance(value, int):
-        if not -(2**63) <= value < 2**63:
-            raise ValueError("Integer outside signed 64-bit range")
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -409,20 +420,18 @@ def _freeze_context(
     if not isinstance(raw_context, Mapping):
         raise PolicyValidationError("json")
     try:
+        decoded = _validate_json_value(
+            dict(context), max_depth=MAX_UNIFIED_MODERATE_DEPTH
+        )
         serialized = json.dumps(
-            dict(context),
+            decoded,
             ensure_ascii=False,
             allow_nan=False,
             separators=(",", ":"),
         ).encode("utf-8")
-        decoded = _decode_strict_json(
-            serialized,
-            max_bytes=MAX_UNIFIED_MODERATE_BYTES,
-            max_depth=MAX_UNIFIED_MODERATE_DEPTH,
-        )
     except (ValueError, TypeError, UnicodeError, RecursionError):
         raise PolicyValidationError("json") from None
-    if not isinstance(decoded, dict):
+    if not isinstance(decoded, dict) or len(serialized) > MAX_UNIFIED_MODERATE_BYTES:
         raise PolicyValidationError("json")
     context_point = decoded.get("interception_point")
     if context_point is not None and context_point != point:
@@ -449,8 +458,77 @@ def compute_request_binding_digest(
         "context": dict(context),
         "selectors": dict(selectors),
     }
-    canonical = canonical_json(envelope).encode("utf-8")
+    canonical = _request_jcs(envelope).encode("utf-8")
     return "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def _request_jcs(value: object) -> str:
+    # The receipt binds binary64 numbers, including integer tokens beyond the
+    # narrower safe-integer range used by the Agent Hooks identity projection.
+    if _is_dict(value):
+        members: list[tuple[str, object]] = []
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("Invalid JSON member name")
+            members.append((key, item))
+        members.sort(key=lambda pair: pair[0].encode("utf-16-be"))
+        return (
+            "{"
+            + ",".join(_request_jcs(k) + ":" + _request_jcs(v) for k, v in members)
+            + "}"
+        )
+    if _is_list(value):
+        return "[" + ",".join(_request_jcs(item) for item in value) + "]"
+    if value is None or isinstance(value, (str, bool)):
+        return json.dumps(value, ensure_ascii=False)
+    if not isinstance(value, (int, float)):
+        raise TypeError("Invalid JSON value")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("Number outside binary64 range") from None
+    if not math.isfinite(number):
+        raise ValueError("Non-finite number")
+    if number == 0:
+        return "0"
+    # repr supplies the shortest round-tripping significand. ECMAScript uses
+    # fixed notation for [1e-6, 1e21) and omits leading exponent zeroes.
+    mantissa, _, exponent = repr(abs(number)).partition("e")
+    integer, _, fraction = mantissa.partition(".")
+    digits = (integer + fraction).rstrip("0")
+    point = len(integer) + int(exponent or "0")
+    if exponent and not -6 <= int(exponent) < 21:
+        body = digits[0] + ("." + digits[1:] if len(digits) > 1 else "")
+        body += f"e{int(exponent):+d}"
+    elif point <= 0:
+        body = "0." + "0" * -point + digits
+    elif point < len(digits):
+        body = digits[:point] + "." + digits[point:]
+    else:
+        body = digits.ljust(point, "0")
+    return ("-" if number < 0 else "") + body
+
+
+@dataclass(frozen=True, slots=True)
+class StoredPolicyRevision:
+    """Trusted publisher's origin of one exact, content-addressed cache document."""
+
+    policy_resource_id: str
+    revision: str
+    semantic_digest: str
+
+    def __post_init__(self) -> None:
+        if not (
+            isinstance(self.policy_resource_id, str)
+            and self.policy_resource_id.startswith(("/", "service://"))
+            and _extract_policy_name(self.policy_resource_id) is not None
+            and not _has_control_or_edge_space(self.policy_resource_id)
+            and isinstance(self.revision, str)
+            and not _has_control_or_edge_space(self.revision)
+            and isinstance(self.semantic_digest, str)
+            and _SHA256_RE.fullmatch(self.semantic_digest)
+        ):
+            raise PolicyValidationError("config")
 
 
 @dataclass(frozen=True, slots=True)
@@ -490,12 +568,20 @@ class PinnedPolicyRef:
         if raw_target is not None:
             if (
                 not isinstance(raw_target, str)
+                or not _canonical_arm_path(raw_target)
                 or _ARM_PROJECT_ID_RE.fullmatch(raw_target) is None
             ):
                 raise PolicyValidationError("config")
-            if _ARM_POLICY_ID_RE.fullmatch(raw_policy_id) is None:
+            if (
+                not raw_policy_id.startswith("/")
+                or _extract_policy_name(raw_policy_id) is None
+            ):
                 raise PolicyValidationError("config")
             if raw_digest is None:
+                raise PolicyValidationError("config")
+            if raw_target.rsplit("/", 2)[0].translate(
+                _ARM_CASE
+            ) != raw_policy_id.rsplit("/", 2)[0].translate(_ARM_CASE):
                 raise PolicyValidationError("config")
         elif _extract_policy_name(raw_policy_id) is None:
             raise PolicyValidationError("config")
@@ -505,32 +591,22 @@ class PinnedPolicyRef:
         cls,
         snapshot: PolicySnapshot,
         *,
-        revision_field: Literal["etag", "revision"] = "etag",
-        policy_id: str | None = None,
-        expected_semantic_digest: str | None = None,
+        stored_revisions: Mapping[str, StoredPolicyRevision],
         target_resource_id: str | None = None,
     ) -> PinnedPolicyRef:
-        """Create a pinned reference from a PR #151 cached PolicySnapshot."""
+        """Resolve the publisher's stored origin by the snapshot's content ETag."""
         if not isinstance(snapshot, PolicySnapshot):
             raise PolicyValidationError("config")
-        if revision_field == "etag":
-            revision = snapshot.etag
-        elif revision_field == "revision":
-            revision = str(snapshot.revision)
-        else:
-            raise PolicyValidationError("config")
-        resolved_policy_id = (
-            snapshot.selection.policy_id if policy_id is None else policy_id
-        )
-        if not _policy_matches_local_snapshot(
-            resolved_policy_id, snapshot.selection.policy_id
+        origin = stored_revisions.get(snapshot.etag)
+        if origin is None or not _policy_resource_matches(
+            snapshot.selection.policy_id, origin.policy_resource_id
         ):
             raise PolicyValidationError("scope")
         return cls(
-            policy_id=resolved_policy_id,
-            expected_revision=revision,
+            policy_id=origin.policy_resource_id,
+            expected_revision=origin.revision,
             agent_id=snapshot.selection.agent_id,
-            expected_semantic_digest=expected_semantic_digest,
+            expected_semantic_digest=origin.semantic_digest,
             target_resource_id=target_resource_id,
         )
 
@@ -549,7 +625,8 @@ class PinnedPolicyRef:
                 "selectedPolicyRevision": self.expected_revision,
                 "selectedPolicySemanticDigest": self.expected_semantic_digest,
             }
-        return {"policyId": self.policy_id}
+        builtin = _SERVICE_BUILTIN_POLICY_RE.fullmatch(self.policy_id)
+        return {"policyId": builtin.group(1) if builtin else self.policy_id}
 
 
 @dataclass(frozen=True, slots=True)
@@ -576,8 +653,7 @@ class HostedUnifiedModerateConfig:
             not url.host
             or url.username
             or url.password
-            or url.query
-            or url.fragment
+            or url != url.copy_with(query=None, fragment=None)
             or url.scheme not in ("https", "http")
         ):
             raise PolicyValidationError("config")
@@ -737,11 +813,10 @@ def _parse_verdict(raw: object) -> Verdict:
         if "value" not in raw_transform:
             normalized["transform"] = {"path": transform_path, "value": None}
     try:
+        _hooks_core.validate_verdict(json.dumps(normalized, allow_nan=False))
         return Verdict.from_wire(normalized)
-    except (ValueError, TypeError, KeyError) as error:
-        raise HostedEvaluationError(
-            f"Hosted response verdict is invalid: {error}"
-        ) from None
+    except (ValueError, TypeError, KeyError):
+        raise HostedEvaluationError("Hosted response verdict is invalid") from None
 
 
 def _require_nonempty_str(value: object, field_name: str) -> str:
@@ -809,6 +884,15 @@ def _parse_layer(raw: object) -> EvaluatedPolicyLayer:
             "Hosted receipt evaluatedPolicyLayers items must be objects"
         )
     layer = cast(dict[str, JsonValue], raw)
+    if layer.keys() - {
+        "kind",
+        "policyResourceId",
+        "policyRevision",
+        "policySemanticDigest",
+        "activatedArtifactDigest",
+        "decision",
+    }:
+        raise HostedEvaluationError("Hosted receipt layer contains unexpected members")
     kind = _require_nonempty_str(layer.get("kind"), "evaluatedPolicyLayers[].kind")
     resource_id = _require_nonempty_str(
         layer.get("policyResourceId"), "evaluatedPolicyLayers[].policyResourceId"
@@ -816,6 +900,13 @@ def _parse_layer(raw: object) -> EvaluatedPolicyLayer:
     revision = _require_nonempty_str(
         layer.get("policyRevision"), "evaluatedPolicyLayers[].policyRevision"
     )
+    if (
+        not _canonical_arm_path(resource_id)
+        and _SERVICE_BUILTIN_POLICY_RE.fullmatch(resource_id) is None
+    ) or _has_control_or_edge_space(revision):
+        raise HostedEvaluationError(
+            "Hosted receipt layer identity or revision is invalid"
+        )
     semantic_digest = _require_nonempty_str(
         layer.get("policySemanticDigest"),
         "evaluatedPolicyLayers[].policySemanticDigest",
@@ -879,7 +970,7 @@ def _verify_hosted_envelope(
         )
 
     aacs = extensions.get("aacs")
-    if not isinstance(aacs, dict):
+    if not isinstance(aacs, dict) or aacs.keys() != {"receipt"}:
         raise HostedEvaluationError("Hosted response missing extensions.aacs")
     receipt_raw = aacs.get("receipt")
     if not isinstance(receipt_raw, dict):
@@ -887,16 +978,29 @@ def _verify_hosted_envelope(
 
     receipt_version = receipt_raw.get("receiptVersion")
     if receipt_version != UNIFIED_MODERATE_API_VERSION:
-        raise HostedEvaluationError(
-            f"Unsupported hosted receiptVersion: {receipt_version!r}"
-        )
+        raise HostedEvaluationError("Unsupported hosted receiptVersion")
 
     expected_profile = policy.hosted_profile
     profile = receipt_raw.get("profile")
     if profile != expected_profile:
-        raise HostedEvaluationError(
-            f"Hosted receipt profile {profile!r} does not match expected {expected_profile!r}"
-        )
+        raise HostedEvaluationError("Hosted receipt profile does not match the request")
+    receipt_fields = {
+        "receiptVersion",
+        "profile",
+        "evaluationId",
+        "attempt",
+        "requestBinding",
+        "evaluatedPolicyLayers",
+        "evaluatedInterventionPoint",
+        "requiredInterventionPoints",
+        "hostProfileVersion",
+        "authenticatedProducerResourceId",
+        "harmResults",
+    }
+    if expected_profile == "foundryProject":
+        receipt_fields.update(("targetResourceId", "targetIncarnation"))
+    if receipt_raw.keys() - receipt_fields:
+        raise HostedEvaluationError("Hosted receipt contains unexpected members")
 
     evaluation_id = _require_nonempty_str(
         receipt_raw.get("evaluationId"), "evaluationId"
@@ -909,7 +1013,8 @@ def _verify_hosted_envelope(
     if not isinstance(request_binding, dict):
         raise HostedEvaluationError("Hosted receipt missing requestBinding")
     if (
-        request_binding.get("algorithm") != "sha256"
+        request_binding.keys() != {"algorithm", "canonicalization", "digest"}
+        or request_binding.get("algorithm") != "sha256"
         or request_binding.get("canonicalization") != "rfc8785"
         or request_binding.get("digest") != expected_binding_digest
     ):
@@ -920,8 +1025,7 @@ def _verify_hosted_envelope(
     evaluated_point = receipt_raw.get("evaluatedInterventionPoint")
     if evaluated_point != point:
         raise HostedEvaluationError(
-            f"Hosted receipt evaluatedInterventionPoint {evaluated_point!r} "
-            f"does not match requested point {point!r}"
+            "Hosted receipt evaluatedInterventionPoint does not match the request"
         )
 
     required_points_raw = receipt_raw.get("requiredInterventionPoints")
@@ -949,7 +1053,9 @@ def _verify_hosted_envelope(
             receipt_raw.get("targetResourceId"), "targetResourceId"
         )
         assert policy.target_resource_id is not None
-        if target_resource_id.casefold() != policy.target_resource_id.casefold():
+        if target_resource_id.translate(
+            _ARM_CASE
+        ) != policy.target_resource_id.translate(_ARM_CASE):
             raise HostedEvaluationError(
                 "Hosted receipt targetResourceId does not match requested project"
             )
@@ -971,19 +1077,17 @@ def _verify_hosted_envelope(
             expected_semantic_digest=policy.expected_semantic_digest,
         )
 
-    expected_layer_kind = (
-        "selected"
-        if expected_profile == "foundryProject"
-        else ("builtIn" if policy.policy_id.startswith("service://") else "namedPolicy")
-    )
+    primary_kinds = {"selected", "builtIn", "namedPolicy"}
     raw_primary_layers = [
         item
         for item in raw_layers
-        if isinstance(item, dict) and item.get("kind") == expected_layer_kind
+        if isinstance(item, dict)
+        and isinstance(item.get("kind"), str)
+        and item.get("kind") in primary_kinds
     ]
     if len(raw_primary_layers) != 1:
         raise PolicyRevisionMismatchError(
-            f"Hosted receipt must contain exactly one {expected_layer_kind!r} layer",
+            "Hosted receipt must contain exactly one primary policy layer",
             policy_id=policy.policy_id,
             expected_revision=policy.expected_revision,
             actual_revision=None,
@@ -994,9 +1098,28 @@ def _verify_hosted_envelope(
     actual_resource_id = raw_primary.get("policyResourceId")
     actual_revision = raw_primary.get("policyRevision")
     actual_digest = raw_primary.get("policySemanticDigest")
-
-    if not isinstance(actual_resource_id, str) or not _policy_resource_matches(
-        policy.policy_id, actual_resource_id
+    is_builtin = policy.policy_id.startswith("service://")
+    expected_layer_kind = (
+        "selected"
+        if expected_profile == "foundryProject"
+        else ("builtIn" if is_builtin else "namedPolicy")
+    )
+    if (
+        raw_primary.get("kind") != expected_layer_kind
+        or not isinstance(actual_resource_id, str)
+        or not _policy_resource_matches(policy.policy_id, actual_resource_id)
+        or (
+            expected_profile == "namedPolicy"
+            and not is_builtin
+            and (
+                not actual_resource_id.startswith("/")
+                or (
+                    not policy.policy_id.startswith("/")
+                    and actual_resource_id.rsplit("/", 2)[0].translate(_ARM_CASE)
+                    != authenticated_producer.translate(_ARM_CASE)
+                )
+            )
+        )
     ):
         raise PolicyRevisionMismatchError(
             "Hosted receipt evaluated a different policy than pinned",
@@ -1029,8 +1152,7 @@ def _verify_hosted_envelope(
 
     if actual_revision != policy.expected_revision:
         raise PolicyRevisionMismatchError(
-            f"Hosted policyRevision {actual_revision!r} does not match "
-            f"pinned revision {policy.expected_revision!r}",
+            "Hosted policyRevision does not match the pinned revision",
             policy_id=policy.policy_id,
             expected_revision=policy.expected_revision,
             actual_revision=actual_revision,
@@ -1059,6 +1181,36 @@ def _verify_hosted_envelope(
 
     layers = tuple(_parse_layer(item) for item in raw_layers)
     primary = next(layer for layer in layers if layer.kind == expected_layer_kind)
+    identities: dict[str, tuple[str, str, str, Decision]] = {}
+    for layer in layers:
+        identity = layer.policy_resource_id
+        if identity.startswith("/"):
+            identity = identity.translate(_ARM_CASE)
+        evaluated = (
+            layer.policy_revision,
+            layer.policy_semantic_digest,
+            layer.activated_artifact_digest,
+            layer.decision,
+        )
+        if identities.setdefault(identity, evaluated) != evaluated:
+            raise HostedEvaluationError(
+                "Hosted receipt contains conflicting evaluations of the same policy"
+            )
+    decisions = {layer.decision for layer in layers}
+    aggregate = (
+        Decision.DENY
+        if Decision.DENY in decisions
+        else Decision.TRANSFORM
+        if Decision.TRANSFORM in decisions
+        else Decision.ALLOW
+    )
+    if verdict.decision != aggregate or (
+        aggregate is Decision.TRANSFORM
+        and (len(identities) != 1 or point in {"agent_startup", "agent_shutdown"})
+    ):
+        raise HostedEvaluationError(
+            "Hosted verdict conflicts with the evaluated policy layers or point"
+        )
 
     harm_results_raw = receipt_raw.get("harmResults")
     harm_results = (
@@ -1086,13 +1238,9 @@ def _verify_hosted_envelope(
     return verdict, primary, receipt
 
 
-def _extract_error_details(
-    response: httpx.Response, body: bytes
-) -> tuple[str | None, str | None, str | None]:
+def _extract_error_code(response: httpx.Response, body: bytes) -> str | None:
     header_code = response.headers.get("x-ms-error-code")
     body_code: str | None = None
-    body_message: str | None = None
-    body_target: str | None = None
     if body:
         try:
             decoded = _decode_strict_json(body)
@@ -1104,13 +1252,21 @@ def _extract_error_details(
                 raw_code = error.get("code")
                 if isinstance(raw_code, str) and 0 < len(raw_code) <= 128:
                     body_code = raw_code
-                raw_message = error.get("message")
-                if isinstance(raw_message, str) and raw_message:
-                    body_message = raw_message[:512]
-                raw_target = error.get("target")
-                if isinstance(raw_target, str) and 0 < len(raw_target) <= 256:
-                    body_target = raw_target
-    return body_code or header_code, body_message, body_target
+    code = body_code or header_code
+    if code in _REVISION_MISMATCH_ERROR_CODES or code in (
+        "InvalidRequest",
+        "Unauthorized",
+        "Forbidden",
+        "NativeRouteDisabled",
+        "TooManyRequests",
+        "InternalError",
+        "PolicyLayerUnavailable",
+        "PolicyFenceChanged",
+        "UnsupportedCapability",
+        "SelectedPolicyRevisionRequired",
+    ):
+        return code
+    return None
 
 
 class HybridPolicyEvaluator:
@@ -1124,6 +1280,7 @@ class HybridPolicyEvaluator:
         self,
         *,
         local_store: LocalPolicyStore | None = None,
+        stored_revisions: Mapping[str, StoredPolicyRevision] | None = None,
         hosted: HostedUnifiedModerateConfig | None = None,
     ) -> None:
         if local_store is None and hosted is None:
@@ -1133,6 +1290,7 @@ class HybridPolicyEvaluator:
         if hosted is not None and not isinstance(hosted, HostedUnifiedModerateConfig):
             raise PolicyValidationError("config")
         self._local_store = local_store
+        self._stored_revisions = dict(stored_revisions or {})
         self._hosted_config = hosted
         self._closed = False
         self._hosted_client: httpx.AsyncClient | None = None
@@ -1225,38 +1383,28 @@ class HybridPolicyEvaluator:
             policy.agent_id if policy.agent_id is not None else policy.policy_id
         )
         snapshot = self._local_store.get_policy(lookup_agent_id)
-        if not _policy_matches_local_snapshot(
-            policy.policy_id, snapshot.selection.policy_id
+        origin = self._stored_revisions.get(snapshot.etag)
+        if (
+            origin is None
+            or snapshot.selection.agent_id != lookup_agent_id
+            or not _policy_resource_matches(
+                snapshot.selection.policy_id, origin.policy_resource_id
+            )
+            or not _policy_resource_matches(policy.policy_id, origin.policy_resource_id)
+            or origin.revision != policy.expected_revision
+            or (
+                policy.expected_semantic_digest is not None
+                and origin.semantic_digest != policy.expected_semantic_digest
+            )
         ):
             raise PolicyRevisionMismatchError(
-                "Local cached policy does not match pinned policy_id",
+                "Local cached policy origin is missing or does not match the pinned policy",
                 policy_id=policy.policy_id,
                 expected_revision=policy.expected_revision,
-                actual_revision=(
-                    str(snapshot.revision)
-                    if policy.expected_revision.isdigit()
-                    else snapshot.etag
-                ),
-                actual_policy_id=snapshot.selection.policy_id,
-            )
-
-        if policy.expected_revision == snapshot.etag:
-            matched_revision = snapshot.etag
-        elif policy.expected_revision == str(snapshot.revision):
-            matched_revision = str(snapshot.revision)
-        else:
-            actual_revision = (
-                str(snapshot.revision)
-                if policy.expected_revision.isdigit()
-                else snapshot.etag
-            )
-            raise PolicyRevisionMismatchError(
-                f"Local snapshot revision {actual_revision!r} does not match "
-                f"pinned revision {policy.expected_revision!r}",
-                policy_id=policy.policy_id,
-                expected_revision=policy.expected_revision,
-                actual_revision=actual_revision,
-                actual_policy_id=snapshot.selection.policy_id,
+                actual_revision=origin.revision if origin else None,
+                actual_policy_id=origin.policy_resource_id if origin else None,
+                expected_semantic_digest=policy.expected_semantic_digest,
+                actual_semantic_digest=origin.semantic_digest if origin else None,
             )
 
         verdict = await evaluate_policy_snapshot(
@@ -1271,7 +1419,7 @@ class HybridPolicyEvaluator:
             extra={
                 "mode": EvaluationMode.LOCAL.value,
                 "policy_id": policy.policy_id,
-                "policy_revision": matched_revision,
+                "policy_revision": origin.revision,
                 "decision": verdict.decision.value,
             },
         )
@@ -1280,9 +1428,9 @@ class HybridPolicyEvaluator:
             decision=verdict.decision,
             verdict=verdict,
             policy_id=policy.policy_id,
-            policy_revision=matched_revision,
-            policy_resource_id=None,
-            policy_semantic_digest=None,
+            policy_revision=origin.revision,
+            policy_resource_id=origin.policy_resource_id,
+            policy_semantic_digest=origin.semantic_digest,
             receipt=None,
         )
 
@@ -1333,6 +1481,14 @@ class HybridPolicyEvaluator:
                     timeout=effective_timeout,
                 ) as response:
                     status = response.status_code
+                    content_encoding = (
+                        response.headers.get("Content-Encoding", "").strip().lower()
+                    )
+                    if content_encoding not in ("", "identity"):
+                        raise HostedEvaluationError(
+                            "Hosted response must not use non-identity Content-Encoding",
+                            status_code=status,
+                        )
                     content_length = response.headers.get("Content-Length")
                     if content_length is not None:
                         if re.fullmatch(r"[0-9]{1,10}", content_length) is None:
@@ -1356,16 +1512,13 @@ class HybridPolicyEvaluator:
                     raw_bytes = bytes(response_body)
 
                     if status != 200:
-                        error_code, error_message, error_target = (
-                            _extract_error_details(response, raw_bytes)
-                        )
+                        error_code = _extract_error_code(response, raw_bytes)
                         if (
                             status == 409
                             and error_code in _REVISION_MISMATCH_ERROR_CODES
                         ):
                             raise PolicyRevisionMismatchError(
-                                error_message
-                                or f"Hosted evaluation rejected pinned revision ({error_code})",
+                                "Hosted evaluation rejected the pinned revision",
                                 policy_id=policy.policy_id,
                                 expected_revision=policy.expected_revision,
                                 actual_revision=None,
@@ -1373,21 +1526,11 @@ class HybridPolicyEvaluator:
                                 error_code=error_code,
                             )
                         raise HostedEvaluationError(
-                            error_message
-                            or f"Hosted Unified Moderate failed with HTTP {status}",
+                            f"Hosted Unified Moderate failed with HTTP {status}",
                             status_code=status,
                             error_code=error_code,
-                            target=error_target,
                         )
 
-                    content_encoding = (
-                        response.headers.get("Content-Encoding", "").strip().lower()
-                    )
-                    if content_encoding not in ("", "identity"):
-                        raise HostedEvaluationError(
-                            "Hosted response must not use non-identity Content-Encoding",
-                            status_code=status,
-                        )
                     content_type = response.headers.get("Content-Type", "").lower()
                     parts = [part.strip() for part in content_type.split(";")]
                     if parts not in (
@@ -1410,7 +1553,7 @@ class HybridPolicyEvaluator:
                 "Hosted Unified Moderate request timed out",
                 error_code="timeout",
             ) from None
-        except httpx.HTTPError:
+        except Exception:  # noqa: BLE001 - custom transport errors can contain credentials.
             raise HostedEvaluationError(
                 "Hosted Unified Moderate transport failed",
                 error_code="transport",
@@ -1434,6 +1577,17 @@ class HybridPolicyEvaluator:
             point=point,
             expected_binding_digest=expected_binding_digest,
         )
+        if verdict.transform is not None:
+            try:
+                _hooks_core.validate_transform_ctx(
+                    body_bytes.decode("utf-8"),
+                    verdict.transform.path,
+                    json.dumps(verdict.transform.value, allow_nan=False),
+                )
+            except ValueError:
+                raise HostedEvaluationError(
+                    "Hosted transform is invalid for the submitted context"
+                ) from None
         _LOG.info(
             "hybrid_policy_evaluated",
             extra={
@@ -1441,7 +1595,6 @@ class HybridPolicyEvaluator:
                 "policy_id": policy.policy_id,
                 "policy_revision": primary.policy_revision,
                 "decision": verdict.decision.value,
-                "evaluation_id": receipt.evaluation_id,
             },
         )
         return HybridEvaluationResult(
