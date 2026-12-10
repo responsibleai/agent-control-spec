@@ -22,6 +22,7 @@ PACKAGE = "agent_control_spec_remote_policy"
 PUBLIC_FILES = frozenset(
     {
         "__init__.py",
+        "_hybrid.py",
         "_worker.py",
         "auth.py",
         "azure.py",
