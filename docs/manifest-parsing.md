@@ -5,8 +5,9 @@ uses `serde-saphyr` for parsing and a small Serde adapter for strict scalar
 typing. It does not coerce strings to numbers or deserialize structs from
 positional sequences. All nested structs, including `extends` URL entries, must
 be mappings. The parser's streaming locations and Serde field paths are retained.
-Normalization preserves line numbers; columns within a normalized scalar can
-refer to its normalized spelling. Diagnostics omit source snippets.
+Diagnostics report line numbers from the original YAML, including for alias uses
+and definitions. An error reported after normalization may use a different column
+where scalar spelling or layout changed. Diagnostics omit source snippets.
 
 Quote strings and keys that look like canonical numbers, booleans or null.
 An empty plain value is null; use `""` for an empty string. Legacy spellings
