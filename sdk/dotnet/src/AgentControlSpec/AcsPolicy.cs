@@ -96,13 +96,29 @@ public static class AcsPolicy
     public static ActivatedPolicy ActivateFromMemory(
         string manifestYaml,
         IReadOnlyDictionary<string, RegoBundle>? bundles = null)
+        => ActivateFromMemoryCore(manifestYaml, bundles, null);
+
+    /// <summary>Activate an in-memory policy with a positive cap on canonical snapshot bytes.</summary>
+    public static ActivatedPolicy ActivateFromMemory(
+        string manifestYaml,
+        IReadOnlyDictionary<string, RegoBundle>? bundles,
+        nuint maxSnapshotBytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfZero(maxSnapshotBytes);
+        return ActivateFromMemoryCore(manifestYaml, bundles, maxSnapshotBytes);
+    }
+
+    private static ActivatedPolicy ActivateFromMemoryCore(
+        string manifestYaml,
+        IReadOnlyDictionary<string, RegoBundle>? bundles,
+        nuint? maxSnapshotBytes)
     {
         ArgumentNullException.ThrowIfNull(manifestYaml);
         var bundlesJson = bundles is null || bundles.Count == 0
             ? null
             : JsonSerializer.Serialize(bundles, RegoBundle.SerializerOptions);
         return ActivatedPolicy.FromHandle(
-            Native.PolicyActivateFromMemory(manifestYaml, bundlesJson));
+            Native.PolicyActivateFromMemory(manifestYaml, bundlesJson, maxSnapshotBytes));
     }
 }
 
