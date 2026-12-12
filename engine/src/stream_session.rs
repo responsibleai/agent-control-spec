@@ -96,7 +96,7 @@
 //! is the unit the external streaming contract uses. Byte offsets and UTF-16
 //! code unit offsets are not interchangeable with them.
 
-use agent_hooks::{Decision, InterceptionPoint, Verdict};
+use agent_hooks::{Decision, InterceptionPoint, SpecVersion, Verdict};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -705,9 +705,8 @@ const RESERVED_REASON_PREFIXES: [&str; 2] = ["runtime_error:", "host_error:"];
 ///   `runtime_error:` reason is reserved too and is deliberately not checked,
 ///   because the profile grants it no trust to abuse and a forged one is no
 ///   stronger than a forged bare `allow`.
-/// * `warnings[].reason` uses neither reserved prefix: checked here, since
-///   `validate` reads only the top level reason. This is stricter than the wire
-///   decoder, which screens `host_error:` alone.
+/// * `warnings[].reason` uses neither reserved prefix: `validate` rejects
+///   `host_error:`, and this profile also rejects `runtime_error:`.
 /// * `message` and `warnings[].message` are strings or absent: the type.
 /// * `warnings` is an array of objects: the type.
 /// * `approval` only on a deny: `validate`. `approval` is an object: the type.
@@ -721,12 +720,8 @@ const RESERVED_REASON_PREFIXES: [&str; 2] = ["runtime_error:", "host_error:"];
 /// * `evidence` is within its size ceiling: `validate`.
 ///
 /// Every wire check appears above. The ones marked "the type" need no code
-/// here because a typed `Verdict` cannot express the shape they reject. The two
-/// marked "checked here" are restated rather than delegated, because the wire
-/// decoder is reachable only from a serialized verdict and a host may build one
-/// as a typed value instead. Restating them means they can drift from the
-/// decoder, so a change to its reserved reason handling has to be mirrored
-/// here. The path grammar cannot drift, because it is the same function.
+/// here because a typed `Verdict` cannot express the shape they reject. The
+/// checks below also cover verdicts built by a host without the wire decoder.
 ///
 /// The agent-hooks checks are authoritative and are reused rather than
 /// restated, so this cannot drift from them. Two adjustments are needed for
@@ -758,26 +753,15 @@ fn verdict_shape_is_invalid(verdict: &Verdict) -> bool {
     let contract_check = if host_authored_denial {
         let mut without_reason = verdict.clone();
         without_reason.reason = None;
-        without_reason.validate()
+        without_reason.validate(SpecVersion::V0_1)
     } else {
-        verdict.validate()
+        verdict.validate(SpecVersion::V0_1)
     };
     if contract_check.is_err() {
         return true;
     }
-    // The typed check covers the top level reason only, so a reserved reason
-    // riding on a warning reaches the record unexamined. Both reserved
-    // namespaces are rejected here, for every decision.
-    //
-    // `host_error:` because a warning is a recorded concern and never the host
-    // reporting its own failure, which is the one thing the carve out above
-    // exists for. `runtime_error:` because that namespace belongs to the
-    // runtime. The policy output normalizer screens a policy's warnings the
-    // same way, but a host may hand the accounting a verdict it built or
-    // decoded itself, so the check is restated here. Neither prefix changes
-    // whether the text is released, since the decision does that, but a
-    // reserved reason in an audit record is a claim about who failed, so the
-    // accounting should not carry one it cannot account for.
+    // As in policy output, never let a warning claim a runtime or host failure.
+    // The host-authored denial exemption above applies only to its top-level reason.
     if verdict
         .warnings
         .iter()
@@ -1590,7 +1574,7 @@ mod tests {
             ..verdict(Decision::Transform)
         };
         assert!(
-            escaping.validate().is_ok(),
+            escaping.validate(SpecVersion::V0_1).is_ok(),
             "the contract check alone does not catch this"
         );
         let error = s
@@ -1624,11 +1608,6 @@ mod tests {
 
     #[test]
     fn a_warning_may_never_carry_a_reserved_reason() {
-        // The typed contract check covers the top level reason only, while the
-        // agent-hooks wire decoder also rejects a reserved reason on a warning.
-        // A verdict handed over as a typed value skips that decoder, so an
-        // allow could otherwise carry a forged host error into the record and
-        // still release the text.
         let mut s = session(&["t"], SafetyLevel::Blocking);
         s.observe(RES, 10).expect("observe");
         let forged = Verdict {
@@ -1638,9 +1617,9 @@ mod tests {
             }],
             ..verdict(Decision::Allow)
         };
-        assert!(
-            forged.validate().is_ok(),
-            "the typed contract check alone does not catch this"
+        assert_eq!(
+            forged.validate(SpecVersion::V0_1),
+            Err(agent_hooks::HostError::VerdictInvalid)
         );
         let error = s
             .record_verdict("t", &span(RES, 0, 10), &forged)
@@ -1688,7 +1667,7 @@ mod tests {
             ..verdict(Decision::Deny)
         };
         assert!(
-            host_deny.validate().is_err(),
+            host_deny.validate(SpecVersion::V0_1).is_err(),
             "the contract check alone rejects this"
         );
         s.record_verdict("t", &span(RES, 0, 10), &host_deny)
@@ -1754,7 +1733,7 @@ mod tests {
         s.observe(RES, 10).expect("observe");
         let bodyless = verdict(Decision::Transform);
         assert!(
-            bodyless.validate().is_err(),
+            bodyless.validate(SpecVersion::V0_1).is_err(),
             "the contract rejects this shape"
         );
         let error = s

@@ -65,6 +65,20 @@ Rust builds require Rust 1.89 or newer. See
 [manifest parsing](docs/manifest-parsing.md) for YAML typing rules, host-controlled
 parsing budgets and parser dependency details.
 
+This draft checkout pins the unpublished Rust build from
+[Agent Hooks `main`](https://github.com/responsibleai/agent-hooks/commit/b8f4440b95539e0d2fd71c8875426ad5a86bbb5e)
+(including the Alloy-generated spec 0.8 contracts from
+[#356](https://github.com/responsibleai/agent-hooks/pull/356)). Hosts using this
+checkout must use the same `agent-hooks-sdk` Git URL and revision as
+[`engine/Cargo.toml`](engine/Cargo.toml) to share Rust types. For the released
+wire contract, pass `SpecVersion::V0_1` to both the emitter and context builder.
+The Rust integration test separately opts into the `v08` feature, validates and
+decodes an Alloy-generated `agent-hooks/0.8` `PreToolCallRequest` with
+`ValidateWire::from_wire_json`, and drives the tool call through ACS on the
+`SpecVersion::V0_1` emitter. This does not change the released wrapper SDK pins
+or establish `0.8` protocol conformance. Packaged installs still require a vetted
+registry build.
+
 Rust: add `agent-control-spec = "0.4.0-beta.1"` to `Cargo.toml`. Cargo
 does not match a pre-release from a bare version requirement, so name
 the exact string while the crate is pre-release. The bundled annotator
