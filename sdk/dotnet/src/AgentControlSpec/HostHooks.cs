@@ -12,7 +12,7 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 
 namespace AgentControlSpec;
 
@@ -168,7 +168,7 @@ public static class AcsManifestTools
 ///     annotator: (name, invocation, input) =&gt; Classify(input));
 /// </code>
 /// </example>
-public sealed class AcsHostInterceptor : IInterceptor, IDisposable
+public sealed class AcsHostInterceptor : IInterceptor, IHookInterceptor, IDisposable
 {
     // The callback delegates are rooted by the handle, which releases
     // them only after the native interceptor is freed. Dropping them
@@ -176,8 +176,8 @@ public sealed class AcsHostInterceptor : IInterceptor, IDisposable
     // intermittent crash under load.
     private readonly Evaluation _evaluation;
 
-    private AcsHostInterceptor(InterceptorHandle handle, int maxConcurrency) =>
-        _evaluation = new Evaluation(handle, this, maxConcurrency);
+    private AcsHostInterceptor(InterceptorHandle handle, int maxConcurrency, string? agentId) =>
+        _evaluation = new Evaluation(handle, this, maxConcurrency, agentId);
 
     private delegate IntPtr NativeAnnotator(
         IntPtr ctx, IntPtr name, IntPtr invocation, IntPtr input, out IntPtr errOut);
@@ -209,6 +209,10 @@ public sealed class AcsHostInterceptor : IInterceptor, IDisposable
     /// Evaluations allowed in flight at once; a call past the cap is denied
     /// without evaluation. Must be at least 1.
     /// </param>
+    /// <param name="agentId">
+    /// Optional trusted agent identifier injected into the engine snapshot as
+    /// <c>agent.id</c> for Cedar principal resolution.
+    /// </param>
     public static AcsHostInterceptor FromPath(
         string manifestPath,
         AnnotatorDispatcher? annotator = null,
@@ -216,9 +220,11 @@ public sealed class AcsHostInterceptor : IInterceptor, IDisposable
         TelemetrySink? telemetry = null,
         PerfTelemetry perfTelemetry = PerfTelemetry.Off,
         string? limits = null,
-        int maxConcurrency = AcsInterceptor.DefaultMaxConcurrency)
+        int maxConcurrency = AcsInterceptor.DefaultMaxConcurrency,
+        string? agentId = null)
     {
         Evaluation.CheckMaxConcurrency(maxConcurrency);
+        AcsVerdictAdapter.ValidateAgentId(agentId);
         var pinned = new List<Delegate>();
 
         // Freed by the native side through this callback, so the string a
@@ -298,21 +304,69 @@ public sealed class AcsHostInterceptor : IInterceptor, IDisposable
             limits);
 
         handle.Pin(pinned);
-        return new AcsHostInterceptor(handle, maxConcurrency);
+        return new AcsHostInterceptor(handle, maxConcurrency, agentId);
     }
 
-    /// <summary>Evaluate one agent context.</summary>
+    /// <inheritdoc />
+    public Task<AgentStartupHookResponse> OnAgentStartupAsync(
+        AgentStartupRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<AgentStartupRequest, AgentStartupHookResponse>(
+            InterceptionPoint.AgentStartup, request, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<InputHookResponse> OnInputAsync(
+        AgentInputRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<AgentInputRequest, InputHookResponse>(
+            InterceptionPoint.Input, request, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<PreModelHookResponse> OnPreModelCallAsync(
+        PreModelCallRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<PreModelCallRequest, PreModelHookResponse>(
+            InterceptionPoint.PreModelCall, request, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<PostModelHookResponse> OnPostModelCallAsync(
+        PostModelCallRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<PostModelCallRequest, PostModelHookResponse>(
+            InterceptionPoint.PostModelCall, request, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<PreToolHookResponse> OnPreToolCallAsync(
+        PreToolCallRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<PreToolCallRequest, PreToolHookResponse>(
+            InterceptionPoint.PreToolCall, request, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<PostToolHookResponse> OnPostToolCallAsync(
+        PostToolCallRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<PostToolCallRequest, PostToolHookResponse>(
+            InterceptionPoint.PostToolCall, request, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<OutputHookResponse> OnOutputAsync(
+        AgentOutputRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<AgentOutputRequest, OutputHookResponse>(
+            InterceptionPoint.Output, request, cancellationToken);
+
+    /// <inheritdoc />
+    public Task<AgentShutdownHookResponse> OnAgentShutdownAsync(
+        AgentShutdownRequest request, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptTypedAsync<AgentShutdownRequest, AgentShutdownHookResponse>(
+            InterceptionPoint.AgentShutdown, request, cancellationToken);
+
+    /// <summary>Evaluate one wire <see cref="HookCall"/>.</summary>
     /// <remarks>
     /// The engine and the host delegates run on a thread of their own, so
     /// a delegate must be safe to call from any thread, and an awaiting
     /// agent-hooks emitter can enforce its timeout. Cancelling
-    /// <paramref name="ct"/> ends the wait, not the engine call or the
-    /// delegate it is inside; once <c>maxConcurrency</c> evaluations are
+    /// <paramref name="cancellationToken"/> ends the wait, not the engine call
+    /// or the delegate it is inside; once <c>maxConcurrency</c> evaluations are
     /// in flight, further calls return a deny with
     /// <c>runtime_error:acs_async_capacity_exceeded</c> without evaluating.
     /// </remarks>
-    public ValueTask<Verdict> InterceptAsync(AgentContext context, CancellationToken ct = default) =>
-        _evaluation.InterceptAsync(context, ct);
+    public Task<HookOutcome> InterceptAsync(HookCall call, CancellationToken cancellationToken = default) =>
+        _evaluation.InterceptRawAsync(call, cancellationToken);
 
     /// <summary>
     /// Marks the interceptor closed. A call already in flight on another

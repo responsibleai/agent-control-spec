@@ -4,9 +4,9 @@
     "net8.0": {
       "ResponsibleAI.AgentHooks": {
         "type": "Direct",
-        "requested": "[0.1.0-beta.3, )",
-        "resolved": "0.1.0-beta.3",
-        "contentHash": "S3hEF9KerAqk/F0y0MoZaWR3SX7f8GqYmfk021hnaQ2Fr5NWPr0saTu8H3pCaGHAlwAKo1rZXV9FdngOppYf9w=="
+        "requested": "[0.8.0-beta.1, 0.9.0-0)",
+        "resolved": "0.8.0-beta.1",
+        "contentHash": "AIZKhe1MKq9y32tCGlvQ/FDdkUimvOgo46N/qiT8mGcfIkcn/dDQ3qmaBJUwhCqTxIADggYIOioRSa1n1ta0Jg=="
       }
     }
   }
