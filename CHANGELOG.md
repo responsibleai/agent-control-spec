@@ -2,10 +2,12 @@
 
 ## Unreleased
 
-- Preview the Rust build from the Agent Hooks #316 merge commit. The
+- Preview the Rust build from Agent Hooks `main` (`b8f4440`, including the
+  Alloy-generated spec 0.8 contracts from `responsibleai/agent-hooks#356`). The
   `AGENT-HOOKS-0.1` conformance suite is unchanged; a separate integration test
-  exercises an Alloy-generated draft request. Release requires a vetted
-  registry build and successful packaged-install checks.
+  validates a tool request with `v08::PreToolCallRequest` and drives it through
+  ACS. Release requires a vetted registry build and successful
+  packaged-install checks.
 
 ## 0.4.0-beta.2
 
