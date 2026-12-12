@@ -301,17 +301,24 @@ def check_node(art: dict, stage: Path) -> dict:
 
 DOTNET_PROGRAM = """
 using AgentControlSpec;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
 var M = __MANIFEST__;
-AgentContext Ctx() => new(JsonNode.Parse(CTX_JSON)!.AsObject());
+static HookCall Call(string json) =>
+    new(InterceptionPoint.Input, JsonNode.Parse(json)!.AsObject(), Timeout.InfiniteTimeSpan);
+static (string Decision, string? Reason) VerdictOf(HookOutcome outcome)
+{
+    var verdict = ((HookOutcome.Responded)outcome).Body["verdict"]!.AsObject();
+    return (
+        verdict["decision"]!.GetValue<string>().ToLowerInvariant(),
+        verdict["reason"] is JsonValue r && r.TryGetValue(out string? s) ? s : null);
+}
 async Task<(string, string?)> Hook(AnnotatorDispatcher d)
 {
     using var i = AcsHostInterceptor.FromPath(M, annotator: d);
-    var v = await i.InterceptAsync(Ctx());
-    return (v.Decision.ToString().ToLowerInvariant(), v.Reason);
+    return VerdictOf(await i.InterceptAsync(Call(CTX_JSON)));
 }
 var calls = 0;
 var b = await Hook((_, _, _) => { calls++; return SEV1; });
@@ -323,6 +330,7 @@ s.RecordOutcome("pii", StreamSourceType.ModelGenerated, 0, r, SegmentOutcome.Cle
 s.Advance(StreamTrack.Response);
 var off = s.SafeOffset(StreamTrack.Response);
 var clean = s.Finish().IsClean;
+using var capped = AcsHostInterceptor.FromPath(M, annotator: (_, _, _) => SEV1, limits: __CAP__);
 Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?>
 {
     ["non_streaming"] = AcsManifest.SupportedVersions().Count > 0,
@@ -337,10 +345,7 @@ Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?>
     ["streaming_clean"] = clean,
     ["streaming_settled"] = s.SafeOffset(StreamTrack.Response),
     ["artifacts_bad_rego"] = AcsManifestTools.ValidateArtifacts(__REGO__, __BADB__).Count,
-    ["limits_capped_denies"] = (await AcsHostInterceptor
-        .FromPath(M, annotator: (_, _, _) => SEV1, limits: __CAP__)
-        .InterceptAsync(new AgentContext(JsonNode.Parse(__BIGCTX__)!.AsObject())))
-        .Decision.ToString().ToLowerInvariant() == "deny",
+    ["limits_capped_denies"] = VerdictOf(await capped.InterceptAsync(Call(__BIGCTX__))).Decision == "deny",
 }));
 """
 

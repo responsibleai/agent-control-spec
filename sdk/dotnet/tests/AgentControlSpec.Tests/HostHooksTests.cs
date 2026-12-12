@@ -9,9 +9,10 @@
 // supply one from any language but Rust.
 
 using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentControlSpec;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 using Xunit;
 
 namespace AgentControlSpec.Tests;
@@ -57,8 +58,15 @@ public sealed class HostHooksTests : IDisposable
         return manifest;
     }
 
-    private static AgentContext Input(string text) =>
-        new((JsonNode.Parse($$"""{"interception_point":"input","input":{{System.Text.Json.JsonSerializer.Serialize(text)}}}""")!).AsObject());
+    private static AgentInputRequest Input(string text) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        Input = new AgentInput
+        {
+            Role = AgentInputRole.User,
+            Content = JsonSerializer.SerializeToElement(text),
+        },
+    };
 
     [Fact]
     public async Task AHostClassifierDecidesTheVerdict()
@@ -75,16 +83,16 @@ public sealed class HostHooksTests : IDisposable
                 return """{"severity":1}""";
             });
 
-        var allowed = await benign.InterceptAsync(Input("hello"));
-        Assert.Equal(Decision.Allow, allowed.Decision);
+        var allowed = await benign.OnInputAsync(Input("hello"));
+        Assert.IsType<AllowVerdict>(allowed.Verdict);
         Assert.Equal(1, calls);
 
         using var harmful = AcsHostInterceptor.FromPath(
             manifest, annotator: (_, _, _) => """{"severity":7}""");
 
-        var denied = await harmful.InterceptAsync(Input("hello"));
-        Assert.Equal(Decision.Deny, denied.Decision);
-        Assert.Equal("unsafe_content", denied.Reason);
+        var denied = await harmful.OnInputAsync(Input("hello"));
+        var deny = Assert.IsType<DenyVerdict>(denied.Verdict);
+        Assert.Equal("unsafe_content", deny.Reason);
     }
 
     [Fact]
@@ -106,7 +114,7 @@ public sealed class HostHooksTests : IDisposable
                 return """{"severity":7}""";
             });
 
-        var call = Task.Run(async () => await interceptor.InterceptAsync(Input("hello")));
+        var call = Task.Run(async () => await interceptor.OnInputAsync(Input("hello")));
         Assert.True(inCallback.Wait(TimeSpan.FromSeconds(10)), "the callback did not start");
         var dispose = Task.Run(() =>
         {
@@ -117,11 +125,11 @@ public sealed class HostHooksTests : IDisposable
         Assert.True(dispose.Wait(TimeSpan.FromSeconds(10)), "Dispose blocked on the in-flight call");
         disposeCalled.Set();
 
-        var verdict = await call;
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.Equal("unsafe_content", verdict.Reason);
+        var response = await call;
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.Equal("unsafe_content", deny.Reason);
         await Assert.ThrowsAsync<ObjectDisposedException>(
-            async () => await interceptor.InterceptAsync(Input("hello")));
+            async () => await interceptor.OnInputAsync(Input("hello")));
     }
 
     private string WriteBlockingFixture()
@@ -152,7 +160,7 @@ public sealed class HostHooksTests : IDisposable
     {
         // The host policy dispatcher blocks well past the emitter's
         // deadline. The emitter must record its timeout deny on time,
-        // which it can do only if InterceptAsync yields while the engine
+        // which it can do only if OnInputAsync yields while the engine
         // runs; evaluated inline, the emission would stay open for the
         // whole wait.
         var manifest = WriteBlockingFixture();
@@ -168,23 +176,19 @@ public sealed class HostHooksTests : IDisposable
                 finished.Set();
                 return """{"decision":"allow"}""";
             });
-        var emitter = new InterceptionEmitter(
-            EnforcementMode.Enforce, timeout: TimeSpan.FromMilliseconds(200));
-        emitter.Register(interceptor, "acs");
-        // The file's Input() helper carries no envelope, and the emitter
-        // denies that as host_error:context_invalid before dispatch.
-        var ctx = new AgentContextBuilder(agentId: "a", framework: "test", sessionId: "s")
-            .Input("hello");
+        var emitter = HookEmitter.CreateBuilder()
+            .WithMode(EnforcementMode.Enforce)
+            .WithTimeouts(TimeSpan.FromMilliseconds(200))
+            .AddHook(interceptor, new BindingOptions { Name = "acs" })
+            .Build();
 
         var sw = Stopwatch.StartNew();
-        var record = await emitter.EmitUncheckedAsync(ctx);
+        var result = await emitter.EmitAsync(Input("hello"));
         sw.Stop();
 
-        Assert.Equal(Decision.Deny, record.Verdict.Decision);
-        // The emitter arms two timers with the same limit: a token it
-        // cancels and a delay it races the call against. Whichever lands
-        // first names the reason; both are fail-closed host denies.
-        var reason = record.Verdict.Reason;
+        Assert.False(result.Proceeds);
+        Assert.Equal(VerdictDecision.Deny, result.Verdict.Decision);
+        var reason = result.Verdict.Reason;
         Assert.True(
             reason is "host_error:interceptor_timeout" or "host_error:interceptor_failed",
             $"unexpected reason {reason}");
@@ -224,7 +228,7 @@ public sealed class HostHooksTests : IDisposable
             });
 
         using var cts = new CancellationTokenSource();
-        var abandoned = interceptor.InterceptAsync(Input("hello"), cts.Token).AsTask();
+        var abandoned = interceptor.OnInputAsync(Input("hello"), cts.Token);
         Assert.True(inDispatcher.Wait(TimeSpan.FromSeconds(10)), "the dispatcher never ran");
         cts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
@@ -232,7 +236,7 @@ public sealed class HostHooksTests : IDisposable
         interceptor.Dispose();
         Assert.False(finished.IsSet, "the abandoned call returned before Dispose");
         await Assert.ThrowsAsync<ObjectDisposedException>(
-            async () => await interceptor.InterceptAsync(Input("hello")));
+            async () => await interceptor.OnInputAsync(Input("hello")));
         Assert.Equal(1, Volatile.Read(ref calls));
 
         release.Set();
@@ -259,20 +263,20 @@ public sealed class HostHooksTests : IDisposable
             },
             maxConcurrency: 1);
 
-        var first = interceptor.InterceptAsync(Input("one")).AsTask();
+        var first = interceptor.OnInputAsync(Input("one"));
         Assert.True(inDispatcher.Wait(TimeSpan.FromSeconds(10)), "the dispatcher never ran");
 
         var sw = Stopwatch.StartNew();
-        var second = await interceptor.InterceptAsync(Input("two"));
+        var second = await interceptor.OnInputAsync(Input("two"));
         sw.Stop();
-        Assert.Equal(Decision.Deny, second.Decision);
-        Assert.Equal("runtime_error:acs_async_capacity_exceeded", second.Reason);
-        Assert.Contains("maxConcurrency", second.Message);
+        var secondDeny = Assert.IsType<DenyVerdict>(second.Verdict);
+        Assert.Equal("runtime_error:acs_async_capacity_exceeded", secondDeny.Reason);
+        Assert.Contains("maxConcurrency", secondDeny.Message);
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"the cap deny took {sw.Elapsed}");
 
         release.Set();
-        Assert.Equal(Decision.Allow, (await first).Decision);
-        Assert.Equal(Decision.Allow, (await interceptor.InterceptAsync(Input("three"))).Decision);
+        Assert.IsType<AllowVerdict>((await first).Verdict);
+        Assert.IsType<AllowVerdict>((await interceptor.OnInputAsync(Input("three"))).Verdict);
         interceptor.Dispose();
     }
 
@@ -343,15 +347,15 @@ public sealed class HostHooksTests : IDisposable
                 return $$"""{"blocked":{{(spans.Count > 0 ? "true" : "false")}}}""";
             });
 
-        var verdict = await interceptor.InterceptAsync(Input("leak"));
+        var response = await interceptor.OnInputAsync(Input("leak"));
 
         Assert.Equal(new[] { "scan", "judge" }, order);
         // `scan` declares no dependency, so it is shown nothing.
         Assert.Equal("{}", seen[0]);
         // `judge` is shown exactly what it declared, and nothing else.
         Assert.Equal("""{"scan":{"spans":[1]}}""", seen[1]);
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.Equal("judge_blocked", verdict.Reason);
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.Equal("judge_blocked", deny.Reason);
     }
 
     [Fact]
@@ -378,12 +382,12 @@ public sealed class HostHooksTests : IDisposable
                 return """{"decision":"allow"}""";
             });
 
-        var verdict = await interceptor.InterceptAsync(Input("leak"));
+        var response = await interceptor.OnInputAsync(Input("leak"));
 
         Assert.Equal(new[] { "scan" }, order);
         Assert.False(policyCalled);
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.Equal("runtime_error:annotation_failed", verdict.Reason);
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.Equal("runtime_error:annotation_failed", deny.Reason);
     }
 
     [Theory]
@@ -463,12 +467,12 @@ public sealed class HostHooksTests : IDisposable
             manifest,
             annotator: (_, _, _) => throw new InvalidOperationException("classifier unreachable"));
 
-        var verdict = await broken.InterceptAsync(Input("hello"));
+        var response = await broken.OnInputAsync(Input("hello"));
 
         // The point of the test: an unreachable classifier must not read
         // as a classifier that found nothing.
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.Equal("runtime_error:annotation_failed", verdict.Reason);
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.Equal("runtime_error:annotation_failed", deny.Reason);
     }
 
     [Fact]
@@ -483,7 +487,7 @@ public sealed class HostHooksTests : IDisposable
             telemetry: events.Add,
             perfTelemetry: PerfTelemetry.Full);
 
-        await interceptor.InterceptAsync(Input("hello"));
+        await interceptor.OnInputAsync(Input("hello"));
 
         Assert.NotEmpty(events);
         Assert.Contains(events, e => e.Contains("intervention_point"));
@@ -500,8 +504,8 @@ public sealed class HostHooksTests : IDisposable
             telemetry: _ => throw new InvalidOperationException("sink is down"));
 
         // A sink records what happened. It does not get a vote on it.
-        var verdict = await interceptor.InterceptAsync(Input("hello"));
-        Assert.Equal(Decision.Allow, verdict.Decision);
+        var response = await interceptor.OnInputAsync(Input("hello"));
+        Assert.IsType<AllowVerdict>(response.Verdict);
     }
 
     [Fact]
@@ -656,7 +660,7 @@ public sealed class HostHooksTests : IDisposable
 
         using var permissive = AcsHostInterceptor.FromPath(
             manifest, annotator: (_, _, _) => """{"severity":1}""");
-        Assert.Equal(Decision.Allow, (await permissive.InterceptAsync(Input(big))).Decision);
+        Assert.IsType<AllowVerdict>((await permissive.OnInputAsync(Input(big))).Verdict);
 
         // The same context against a cap smaller than it. A host that
         // asked for a smaller bound and kept the larger one would believe
@@ -666,9 +670,9 @@ public sealed class HostHooksTests : IDisposable
             annotator: (_, _, _) => """{"severity":1}""",
             limits: """{"max_snapshot_bytes": 64}""");
 
-        var verdict = await capped.InterceptAsync(Input(big));
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.StartsWith("runtime_error:", verdict.Reason);
+        var response = await capped.OnInputAsync(Input(big));
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.StartsWith("runtime_error:", deny.Reason);
     }
 
     [Fact]
@@ -687,7 +691,7 @@ public sealed class HostHooksTests : IDisposable
 
         using var permissive = AcsHostInterceptor.FromPath(
             child, annotator: (_, _, _) => """{"severity":1}""");
-        Assert.Equal(Decision.Allow, (await permissive.InterceptAsync(Input("hi"))).Decision);
+        Assert.IsType<AllowVerdict>((await permissive.OnInputAsync(Input("hi"))).Verdict);
 
         var error = Assert.Throws<AgentControlSpecNativeException>(() =>
             AcsHostInterceptor.FromPath(
@@ -742,9 +746,9 @@ public sealed class HostHooksTests : IDisposable
                 return """{"label":"safe"}""";
             });
 
-        var verdict = await acs.InterceptAsync(Input("hello"));
+        var response = await acs.OnInputAsync(Input("hello"));
 
-        Assert.Equal(Decision.Allow, verdict.Decision);
+        Assert.IsType<AllowVerdict>(response.Verdict);
         var invocation = JsonNode.Parse(invocationJson!)!.AsObject();
         Assert.Equal("ACS_DOTNET_LOCAL_TEST_KEY", (string?)invocation["api_key_env"]);
         Assert.False(invocation.ContainsKey("url_sourced"));

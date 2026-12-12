@@ -338,7 +338,7 @@ jobs:
           dotnet-version: "8.0.x"
       - run: dotnet restore --nologo --locked-mode
         working-directory: sdk/dotnet
-      - name: Verify the restored Agent Hooks DLL also enables CFG
+      - name: Verify Agent Hooks 0.8 ships no native Windows DLL
         shell: pwsh
         run: |
           $lock = Get-Content sdk/dotnet/src/AgentControlSpec/packages.lock.json -Raw | ConvertFrom-Json
@@ -346,7 +346,11 @@ jobs:
           $packages = dotnet nuget locals global-packages --list --force-english-output
           if ($LASTEXITCODE -ne 0) { throw "Cannot resolve the NuGet global packages directory." }
           $packages = $packages -replace '^global-packages:\s*', ''
-          ./scripts/check-windows-cfg.ps1 -Dll (Join-Path $packages "responsibleai.agenthooks/$version/runtimes/win-x64/native/agent_hooks_ffi.dll")
+          $nativeDlls = Get-ChildItem -Path (Join-Path $packages "responsibleai.agenthooks/$version") -Filter "*.dll" -Recurse |
+            Where-Object { $_.FullName -match '[/\\]runtimes[/\\][^/\\]+[/\\]native[/\\]' }
+          if ($nativeDlls) {
+            throw "Unexpected native DLLs found in ResponsibleAI.AgentHooks $version; restore CFG verification: $($nativeDlls.FullName -join ', ')"
+          }
       - name: Test the Windows binding with CFG enabled
         shell: pwsh
         run: |
