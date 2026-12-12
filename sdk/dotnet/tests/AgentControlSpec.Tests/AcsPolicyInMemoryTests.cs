@@ -150,8 +150,10 @@ public sealed class AcsPolicyInMemoryTests
 
     // The in-memory path must be the disk path without the read, not a
     // second implementation that can drift from it.
-    [Fact]
-    public void APolicyDecidesTheSameFromDiskAndFromMemory()
+    [Theory]
+    [InlineData(false, "permitted")]
+    [InlineData(true, "display_name_is_null")]
+    public void APolicyDecidesTheSameFromDiskAndFromMemory(bool mountNull, string expectedReason)
     {
         var dir = Path.Combine(
             Path.GetTempPath(),
@@ -160,8 +162,30 @@ public sealed class AcsPolicyInMemoryTests
         Directory.CreateDirectory(bundleDir);
         try
         {
-            var module = Module("allow", "permitted");
+            var module = mountNull ? """
+                package gate
+
+                verdict := {"decision": "allow", "reason": "display_name_is_null"} if {
+                    data.fixture.display_name == null
+                }
+                """ : Module("allow", expectedReason);
             File.WriteAllText(Path.Combine(bundleDir, "gate.rego"), module);
+            var bundle = new RegoBundle
+            {
+                Modules = new Dictionary<string, string> { ["gate.rego"] = module },
+            };
+            if (mountNull)
+            {
+                const string document = "null";
+                var dataDir = Path.Combine(bundleDir, "fixture", "display_name");
+                Directory.CreateDirectory(dataDir);
+                File.WriteAllText(Path.Combine(dataDir, "data.json"), document);
+                bundle.Data.Add(new RegoDataDocument
+                {
+                    Mount = ["fixture", "display_name"],
+                    Document = JsonNode.Parse(document),
+                });
+            }
 
             var onDiskManifest = ManifestYaml.Replace(
                 "    query: data.gate.verdict",
@@ -171,20 +195,33 @@ public sealed class AcsPolicyInMemoryTests
             File.WriteAllText(manifestPath, onDiskManifest);
 
             using var fromDisk = AcsPolicy.Activate(manifestPath);
-            using var fromMemory = AcsPolicy.ActivateFromMemory(
-                ManifestYaml, Bundles("allow", "permitted"));
-
             var diskVerdict = Decide(fromDisk);
+            Assert.Equal(Decision.Allow, diskVerdict.Decision);
+            Assert.Equal(expectedReason, diskVerdict.Reason);
+
+            using var fromMemory = AcsPolicy.ActivateFromMemory(
+                ManifestYaml, new Dictionary<string, RegoBundle> { ["gate"] = bundle });
             var memoryVerdict = Decide(fromMemory);
 
             Assert.Equal(diskVerdict.Decision, memoryVerdict.Decision);
             Assert.Equal(diskVerdict.Reason, memoryVerdict.Reason);
-            Assert.Equal(Decision.Allow, memoryVerdict.Decision);
         }
         finally
         {
             Directory.Delete(dir, recursive: true);
         }
+    }
+
+    [Fact]
+    public void AMountedDataEntryWithoutADocumentIsRefused()
+    {
+        var bundles = Bundles("allow", "permitted");
+        bundles["gate"].Data.Add(new RegoDataDocument { Mount = ["fixture", "display_name"] });
+
+        var error = Assert.Throws<AgentControlSpecNativeException>(
+            () => AcsPolicy.ActivateFromMemory(ManifestYaml, bundles));
+
+        Assert.Contains("missing field `document`", error.Message, StringComparison.Ordinal);
     }
 
     // A manifest parsed from text has no directory of its own, so a

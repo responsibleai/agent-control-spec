@@ -103,7 +103,9 @@ using var policy = AcsPolicy.ActivateFromMemory(manifestYaml, bundles);
 ```
 
 `Mount` says where a data document lands under `data`; on disk that
-comes from the file's directory, and nothing implies it in memory. A
+comes from the file's directory, and nothing implies it in memory. Use
+`Document = null` to mount an explicit JSON `null` at a nested key.
+Leaving `Document` unset on a data entry fails activation. A
 `RegoBundle` carries source text and nothing compiled, so it costs
 microseconds to build and is not worth caching on its own. Cache the
 activated policy.
