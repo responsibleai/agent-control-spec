@@ -15,6 +15,8 @@
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using AgentHooks;
 
 namespace AgentControlSpec;
@@ -118,9 +120,19 @@ public sealed class RegoBundle
     internal static readonly JsonSerializerOptions SerializerOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
-        DefaultIgnoreCondition =
-            System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver { Modifiers = { ConfigureDataDocument } },
     };
+
+    private static void ConfigureDataDocument(JsonTypeInfo typeInfo)
+    {
+        if (typeInfo.Type != typeof(RegoDataDocument))
+            return;
+
+        var name = JsonNamingPolicy.SnakeCaseLower.ConvertName(nameof(RegoDataDocument.Document));
+        typeInfo.Properties.Single(property => property.Name == name).ShouldSerialize =
+            static (entry, _) => ((RegoDataDocument)entry).HasDocument;
+    }
 
     /// <summary>Rego module source by module name.</summary>
     /// <remarks>
@@ -141,14 +153,28 @@ public sealed class RegoBundle
 /// </remarks>
 public sealed class RegoDataDocument
 {
+    private JsonNode? _document;
+    internal bool HasDocument { get; private set; }
+
     /// <summary>
     /// Path under <c>data</c>, outermost segment first. Empty mounts at
     /// the data root.
     /// </summary>
     public IList<string> Mount { get; init; } = new List<string>();
 
-    /// <summary>The document.</summary>
-    public JsonNode? Document { get; init; }
+    /// <summary>
+    /// The JSON document. Assign <see langword="null"/> to supply JSON null.
+    /// Leaving this property unset fails activation.
+    /// </summary>
+    public JsonNode? Document
+    {
+        get => _document;
+        init
+        {
+            _document = value;
+            HasDocument = true;
+        }
+    }
 }
 
 /// <summary>An immutable, ready-to-evaluate policy version.</summary>
