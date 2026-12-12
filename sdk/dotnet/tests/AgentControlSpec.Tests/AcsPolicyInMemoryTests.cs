@@ -56,6 +56,32 @@ public sealed class AcsPolicyInMemoryTests
         policy.Evaluate(InterceptionPoint.Input, InputContext());
 
     [Fact]
+    public void ExplicitSnapshotLimitAllowsHostOverheadWithoutChangingTheDefault()
+    {
+        const int defaultCap = 1024 * 1024;
+        var context = JsonNode.Parse(InputContext())!.AsObject();
+        context["extensions"] = new JsonObject { ["partner"] = new JsonObject { ["padding"] = "" } };
+        var padding = defaultCap - Canonical.Json(context).Length;
+        context["extensions"]!["partner"]!["padding"] = new string('x', padding);
+        var request = Canonical.Json(context);
+        context["host_context"] = new JsonObject { ["resource_id"] = "test-account" };
+        var snapshot = Canonical.Json(context);
+        var bundles = Bundles("allow", "evaluated");
+        using var defaultPolicy = AcsPolicy.ActivateFromMemory(ManifestYaml, bundles);
+        using var boundedPolicy = AcsPolicy.ActivateFromMemory(ManifestYaml, bundles, defaultCap + 4096);
+
+        Assert.Equal(defaultCap, System.Text.Encoding.UTF8.GetByteCount(request));
+        Assert.Equal("evaluated", defaultPolicy.Evaluate(InterceptionPoint.Input, request).Reason);
+        Assert.Equal("runtime_error:resource_limit_exceeded",
+            defaultPolicy.Evaluate(InterceptionPoint.Input, snapshot).Reason);
+        Assert.Equal("evaluated", boundedPolicy.Evaluate(InterceptionPoint.Input, snapshot).Reason);
+
+        context["extensions"]!["partner"]!["padding"] = new string('x', padding + 4096);
+        Assert.Equal("runtime_error:resource_limit_exceeded",
+            boundedPolicy.Evaluate(InterceptionPoint.Input, Canonical.Json(context)).Reason);
+    }
+
+    [Fact]
     public void ABundleHeldOnlyInMemoryDecides()
     {
         using var policy = AcsPolicy.ActivateFromMemory(

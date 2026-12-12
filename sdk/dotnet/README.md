@@ -102,6 +102,10 @@ var bundles = new Dictionary<string, RegoBundle>
 using var policy = AcsPolicy.ActivateFromMemory(manifestYaml, bundles);
 ```
 
+Hosts that add fields to a request before evaluating it can pass
+`maxSnapshotBytes` to set a bounded limit on the canonical snapshot, including
+those fields. Omitting the argument keeps the engine's default limit.
+
 `Mount` says where a data document lands under `data`; on disk that
 comes from the file's directory, and nothing implies it in memory. A
 `RegoBundle` carries source text and nothing compiled, so it costs

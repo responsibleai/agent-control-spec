@@ -56,6 +56,10 @@ internal static partial class Native
         string manifestYaml, string? bundlesJson, out IntPtr errOut);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial IntPtr acs_policy_activate_from_memory_with_snapshot_limit(
+        string manifestYaml, string? bundlesJson, nuint maxSnapshotBytes, out IntPtr errOut);
+
+    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     private static partial IntPtr acs_policy_evaluate(
         IntPtr handle, string point, string contextJson, out IntPtr errOut);
 
@@ -298,9 +302,12 @@ internal static partial class Native
     }
 
     internal static ActivatedPolicyHandle PolicyActivateFromMemory(
-        string manifestYaml, string? bundlesJson)
+        string manifestYaml, string? bundlesJson, nuint? maxSnapshotBytes = null)
     {
-        var raw = acs_policy_activate_from_memory(manifestYaml, bundlesJson, out var err);
+        IntPtr err;
+        var raw = maxSnapshotBytes is { } limit
+            ? acs_policy_activate_from_memory_with_snapshot_limit(manifestYaml, bundlesJson, limit, out err)
+            : acs_policy_activate_from_memory(manifestYaml, bundlesJson, out err);
         // Ownership first, as above: an error raised on the way out must
         // not strand a handle the engine did return.
         var handle = new ActivatedPolicyHandle(raw);

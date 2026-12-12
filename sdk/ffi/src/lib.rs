@@ -676,6 +676,20 @@ pub unsafe extern "C" fn acs_policy_activate_from_memory(
     bundles_json: *const c_char,
     err_out: *mut *mut c_char,
 ) -> *mut AcsActivatedPolicy {
+    acs_policy_activate_from_memory_with_snapshot_limit(manifest_yaml, bundles_json, 0, err_out)
+}
+
+/// Activate an in-memory policy with a snapshot byte cap. Zero keeps the default.
+///
+/// # Safety
+/// The pointer requirements are the same as for [`acs_policy_activate_from_memory`].
+#[no_mangle]
+pub unsafe extern "C" fn acs_policy_activate_from_memory_with_snapshot_limit(
+    manifest_yaml: *const c_char,
+    bundles_json: *const c_char,
+    max_snapshot_bytes: usize,
+    err_out: *mut *mut c_char,
+) -> *mut AcsActivatedPolicy {
     clear_err(err_out);
     let result = catch_unwind(AssertUnwindSafe(|| {
         let manifest_yaml = read_utf8(manifest_yaml, "manifest_yaml", err_out)?;
@@ -683,11 +697,18 @@ pub unsafe extern "C" fn acs_policy_activate_from_memory(
             Some(bundles) => bundles,
             None => return None,
         };
-        let policy = match ActivatedPolicy::activate_from_memory_with(
+        let mut limits = Limits::default();
+        if max_snapshot_bytes != 0 {
+            limits.max_snapshot_bytes = max_snapshot_bytes;
+        }
+        let policy = match ActivatedPolicy::activate_from_memory_with_telemetry_perf_and_limits(
             manifest_yaml,
             bundles,
             default_annotator_dispatcher(),
             Arc::new(BindingPolicyDispatcher::new()),
+            Arc::new(NoopTelemetrySink),
+            agent_control_spec::PerfTelemetry::default(),
+            limits,
         ) {
             Ok(p) => p,
             Err(e) => {
