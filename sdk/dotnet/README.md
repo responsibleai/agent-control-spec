@@ -18,9 +18,10 @@ annotators, and evaluation blocks for the annotator budget. A manifest
 with no annotators makes no network call.
 
 `InterceptAsync` runs the engine on a thread of its own, so the
-emitter's timeout can fire while it waits; cancelling the token ends the
-wait, not the engine call, which keeps its thread until every dispatcher
-returns.
+emitter's timeout can fire while it waits. If cancellation is observed
+before native evaluation starts, ACS skips that evaluation. Once the engine
+call starts, cancellation ends the wait, not the engine call, and the
+call keeps its concurrency slot until it finishes.
 
 ## Install
 
