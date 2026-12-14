@@ -7,9 +7,10 @@ Kit corpus, vendored verbatim from agent-hooks `0.1.0-beta.2`
 against this repository's reference host and is the source of the
 conformance report in `conformance/agent-hooks/REPORT.md`.
 
-This release matches the `agent-hooks-sdk` version the engine
-resolves (`engine/Cargo.toml`, `Cargo.lock`), so the runner and the
-corpus come from the same release.
+The corpus remains fixed at `0.1.0-beta.2` as a compatibility check. The checkout
+uses the `agent-hooks-sdk` Rust preview pinned in `engine/Cargo.toml` and both
+lockfiles; it does not claim conformance against the preview's newer vectors.
+`REPORT.md` describes the SDK and corpus used in the last executed run.
 
 Source of the current copy:
 

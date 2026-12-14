@@ -14,6 +14,7 @@ use agent_control_spec::{
 };
 use agent_hooks::{
     canonical_json, AgentContextBuilder, EnforcementMode, InterceptionEmitter, InterceptionRecord,
+    SpecVersion,
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -221,7 +222,7 @@ fn transform_with_oversize_pointers_keeps_the_verdict_and_degrades_the_evidence(
     assert_eq!(transform.value, json!("[redacted]"));
     assert_eq!(verdict.result_labels, vec!["pii".to_string()]);
     verdict
-        .validate()
+        .validate(SpecVersion::V0_1)
         .expect("degraded verdict passes the section 5 gate");
 
     // The evidence is present, under the cap, and a key-order prefix.
@@ -521,11 +522,12 @@ async fn truncation_warning_lands_on_the_interception_record() {
 
     let records: Arc<Mutex<Vec<InterceptionRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = records.clone();
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.set_record_sink(move |record| sink.lock().unwrap().push(record.clone()));
     emitter.register(Box::new(AcsInterceptor::new(runtime)));
 
-    let mut builder = AgentContextBuilder::new("demo-agent", "acs-tests", "session-1");
+    let mut builder =
+        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
     let mut ctx = builder.pre_tool_call(
         "tc-1",
         "wire_transfer",
@@ -736,11 +738,12 @@ async fn a_forged_marker_never_reaches_the_interception_record() {
 
     let records: Arc<Mutex<Vec<InterceptionRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sink = records.clone();
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.set_record_sink(move |record| sink.lock().unwrap().push(record.clone()));
     emitter.register(Box::new(AcsInterceptor::new(runtime)));
 
-    let mut builder = AgentContextBuilder::new("demo-agent", "acs-tests", "session-1");
+    let mut builder =
+        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
     let mut ctx = builder.pre_tool_call("tc-1", "wire_transfer", json!({"amount": 100}));
     let blocked = emitter
         .emit(&mut ctx)
@@ -890,7 +893,7 @@ fn when_nothing_fits_the_evidence_is_the_empty_object() {
 
     assert_eq!(verdict.decision, Decision::Allow, "{verdict:#?}");
     verdict
-        .validate()
+        .validate(SpecVersion::V0_1)
         .expect("the empty object passes the section 5 gate");
     assert_eq!(
         serde_json::to_value(kept_evidence(&verdict)).unwrap(),

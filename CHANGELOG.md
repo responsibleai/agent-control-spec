@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Preview the Rust build from Agent Hooks `main` (`b8f4440`, including the
+  Alloy-generated spec 0.8 contracts from `responsibleai/agent-hooks#356`). The
+  `AGENT-HOOKS-0.1` conformance suite is unchanged; a separate integration test
+  validates a tool request with `v08::PreToolCallRequest` and drives it through
+  ACS. Release requires a vetted registry build and successful
+  packaged-install checks.
+
 ## 0.4.0-beta.2
 
 - Windows MSVC builds enable Control Flow Guard (CFG). CI tests CFG metadata

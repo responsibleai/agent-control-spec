@@ -13,7 +13,7 @@
 //! three-decision agent-hooks verdict.
 
 use crate::{JsonValue, RuntimeError};
-use agent_hooks::{canonical_json, Decision, Evidence, Transform, Verdict, Warning};
+use agent_hooks::{canonical_json, Decision, Evidence, SpecVersion, Transform, Verdict, Warning};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -400,7 +400,7 @@ pub fn normalize_policy_output(output: JsonValue) -> Result<Verdict, RuntimeErro
     // size bound) are authoritative for anything the engine hands the
     // host.
     verdict
-        .validate()
+        .validate(SpecVersion::V0_1)
         .map_err(|err| RuntimeError::PolicyOutputInvalid(format!("verdict fails §5: {err:?}")))?;
     Ok(verdict)
 }
@@ -687,14 +687,17 @@ mod tests {
             evidence: Some(at_cap),
             ..Verdict::allow()
         }
-        .validate()
+        .validate(SpecVersion::V0_1)
         .expect("evidence at the cap passes the SDK gate");
 
         let over = Verdict {
             evidence: Some(artefact_only(EVIDENCE_MAX_BYTES + 1)),
             ..Verdict::allow()
         };
-        assert!(over.validate().is_err(), "one byte over fails the SDK gate");
+        assert!(
+            over.validate(SpecVersion::V0_1).is_err(),
+            "one byte over fails the SDK gate"
+        );
     }
 
     #[test]
@@ -968,7 +971,7 @@ mod tests {
             evidence: Some(degraded.evidence),
             ..Verdict::allow()
         }
-        .validate()
+        .validate(SpecVersion::V0_1)
         .expect("degraded evidence passes the SDK gate");
     }
 
