@@ -46,9 +46,14 @@ with no annotators makes no network call.
   `AcsPolicy.ActivateFromMemory` to inject a fresh trusted `agent: { id }`
   object for Cedar `Agent::<id>` principal resolution.
 - **Whole-target transforms and validation:** Path-based `$target` transforms
-  returned by ACS policies are translated against the spec 0.8 point target
+  are relative to the evaluated `policy_target`. For example, with
+  `$.output.content`, `$target.label` edits `output.content.label` and
+  `$target` replaces only `output.content`. The selector must be at or below
+  the spec 0.8 point target
   member (`input`, `messages`, `response`, `tool_call.args`, `tool_result.value`,
-  `output`) into whole-target replacements. Invalid transform shapes, forbidden
+  `output`). The adapter returns the entire updated member. Use the matching
+  native library with `acs_intercept_with_target` and `acs_policy_evaluate_with_target`.
+  Invalid transform shapes, missing or incompatible selectors, forbidden
   transform points, reserved `host_error:` / `host_warning:` prefixes, I-JSON
   domain violations, and oversized evidence all fail closed with
   `runtime_error:policy_output_invalid`.

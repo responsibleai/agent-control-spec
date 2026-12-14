@@ -345,7 +345,8 @@ internal static class AcsVerdictAdapter
         // so an omitted `value` member from the engine represents JSON null.
         transformObj.TryGetPropertyValue("value", out var valueNode);
 
-        if (!TryBuildWholeTargetReplacement(targetSpec, wireRequest, path, valueNode, out var replacement, out var error))
+        if (!TryBuildWholeTargetReplacement(targetSpec, wireRequest, engineVerdict["policy_target_segments"] as JsonArray,
+            path, valueNode, out var replacement, out var error))
         {
             return BuildFailClosedDeny(PolicyOutputInvalidReason, error!);
         }
@@ -360,20 +361,43 @@ internal static class AcsVerdictAdapter
     private static bool TryBuildWholeTargetReplacement(
         TransformTarget targetSpec,
         JsonObject? wireRequest,
+        JsonArray? selector,
         string path,
         JsonNode? valueNode,
         out JsonNode? replacement,
         out string? error)
     {
         replacement = null;
-        error = null;
-
-        if (!TryParseTargetPath(path, out var segments))
+        if (!TryParseTargetPath(path, out var edit))
         {
             error = $"invalid transform path '{path}'";
             return false;
         }
 
+        // ACS edits are relative to the selected value, not the Hooks member.
+        error = "policy target is missing or outside the writable member";
+        if (selector is null || selector.Count < targetSpec.Path.Length)
+            return false;
+
+        var segments = new List<PathSegment>();
+        for (var i = 0; i < selector.Count; i++)
+        {
+            if (selector[i] is not JsonValue part)
+                return false;
+            if (i < targetSpec.Path.Length)
+            {
+                if (!part.TryGetValue(out string? field) || field != targetSpec.Path[i])
+                    return false;
+            }
+            else if (part.TryGetValue(out string? name) && name is not null)
+                segments.Add(new PathSegment(name, -1));
+            else if (part.TryGetValue(out int index) && index >= 0)
+                segments.Add(new PathSegment(null, index));
+            else
+                return false;
+        }
+        error = null;
+        segments.AddRange(edit);
         if (segments.Count == 0)
         {
             replacement = valueNode?.DeepClone();
