@@ -4,9 +4,10 @@ One tag releases the runtime packages listed below together. The optional
 generator shares their version number and CI consistency checks, but is outside
 the tag's publication set. The tag workflow does not publish the generator.
 
-1. Bump the version on every surface (workspace `Cargo.toml`,
-   `sdk/python/{Cargo.toml,pyproject.toml}` + `Cargo.lock`,
-   `sdk/node/package.json` + `npm/*/package.json` + lockfile,
+1. Bump the version on every surface (workspace `Cargo.toml` + `Cargo.lock`,
+   `sdk/python/{Cargo.toml,pyproject.toml,Cargo.lock}`,
+   `sdk/node/package.json` + `npm/*/package.json` + `package-lock.json`
+   (top-level and root package versions),
    `sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj`,
    `generator/pyproject.toml`, `sdk/remote-policy/python/pyproject.toml`) and add a
    `CHANGELOG.md` entry, through a PR. Python's `__version__` is NOT on
