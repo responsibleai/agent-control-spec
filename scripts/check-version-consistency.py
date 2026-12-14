@@ -7,15 +7,18 @@ Manifest contract versions are separate. The engine's artifact tests compare
 every registered contract against the schema, specification, and changelog.
 
 Runtime packages release together. The generator shares their version metadata
-but is outside tag publication. All these manifests must agree:
+but is outside tag publication. All these version surfaces must agree:
 
   Cargo.toml                   [workspace.package] version   (SemVer)
+  Cargo.lock                   workspace crates             (SemVer)
+  sdk/python/Cargo.lock        binding and local engine      (SemVer)
   sdk/python/Cargo.toml        [package] version             (SemVer)
   sdk/python/Cargo.toml        agent-control-spec req         (SemVer)
   sdk/python/pyproject.toml    [project] version             (PEP 440)
   sdk/remote-policy/python/pyproject.toml [project] version   (PEP 440)
   generator/pyproject.toml     [project] version             (PEP 440)
   sdk/node/package.json        version                       (SemVer)
+  sdk/node/package-lock.json   top-level and root package     (SemVer)
   sdk/node/npm/*/package.json  version                       (SemVer)
   sdk/dotnet csproj            <Version>                     (SemVer)
 
@@ -61,6 +64,15 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+LOCAL_CRATES = {
+    "Cargo.lock": (
+        "agent-control-spec",
+        "agent-control-spec-ffi",
+        "agent-control-spec-node",
+    ),
+    "sdk/python/Cargo.lock": ("agent-control-spec", "agent-control-spec-py"),
+}
 
 # The files that pin the maturin build backend besides pyproject.toml.
 MATURIN_PIN_FILES = (
@@ -142,6 +154,11 @@ def read_versions() -> dict[str, str]:
 
     pkg = json.loads((ROOT / "sdk/node/package.json").read_text(encoding="utf-8"))
     versions["sdk/node/package.json"] = pkg["version"]
+    lock = json.loads((ROOT / "sdk/node/package-lock.json").read_text(encoding="utf-8"))
+    versions["sdk/node/package-lock.json"] = lock["version"]
+    versions["sdk/node/package-lock.json (root package)"] = lock["packages"][""][
+        "version"
+    ]
 
     for plat in sorted((ROOT / "sdk/node/npm").iterdir()):
         p = plat / "package.json"
@@ -211,6 +228,10 @@ def main() -> int:
             ),
         }
         stale = stale_dev_lock_pins()
+        locks = {
+            path: tomllib.loads((ROOT / path).read_text(encoding="utf-8"))["package"]
+            for path in LOCAL_CRATES
+        }
     except FileNotFoundError as exc:
         print(
             f"::error::missing version surface: {Path(exc.filename).relative_to(ROOT).as_posix()}"
@@ -228,9 +249,18 @@ def main() -> int:
                 print(f"  {path}: {version}")
             return 1
     regorus = {}
-    for relative in ("Cargo.lock", "sdk/python/Cargo.lock"):
-        lock = tomllib.loads((ROOT / relative).read_text(encoding="utf-8"))
-        resolved = [p["version"] for p in lock["package"] if p["name"] == "regorus"]
+    for relative, packages in locks.items():
+        for crate in LOCAL_CRATES[relative]:
+            local = [
+                p["version"]
+                for p in packages
+                if p["name"] == crate and "source" not in p
+            ]
+            if len(local) != 1:
+                print(f"::error::{relative} must contain exactly one local {crate}")
+                return 1
+            versions[f"{relative} ({crate})"] = local[0]
+        resolved = [p["version"] for p in packages if p["name"] == "regorus"]
         assert len(resolved) == 1, (
             f"{relative} must resolve exactly one Regorus version"
         )
