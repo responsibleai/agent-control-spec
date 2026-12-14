@@ -74,7 +74,7 @@ auto = ["default-dispatchers"]
 tokio = ["dep:tokio", "agent-hooks-sdk/tokio-timeout"]
 
 [dependencies]
-agent-hooks-sdk = "0.1.0-beta.2"
+agent-hooks-sdk = { version = "=0.1.0-beta.4", git = "https://github.com/responsibleai/agent-hooks.git", rev = "5cad56b28a5098a28c2e19250103f3c4446d865d" }
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -94,7 +94,7 @@ tokio = { version = "1", features = ["rt"], optional = true }
 
 [dev-dependencies]
 serde-saphyr = { version = "2.0", default-features = false, features = ["serialize", "deserialize"] }
-agent-hooks-sdk = { version = "0.1.0-beta.2", features = ["ctk"] }
+agent-hooks-sdk = { version = "=0.1.0-beta.4", git = "https://github.com/responsibleai/agent-hooks.git", rev = "5cad56b28a5098a28c2e19250103f3c4446d865d", features = ["ctk"] }
 tokio = { version = "1", features = ["macros", "rt"] }
 jsonschema = { version = "0.47", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
