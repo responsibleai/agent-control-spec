@@ -10,8 +10,8 @@
 # only in a consumer's process, on the first call.
 #
 # So this builds a throwaway console app outside the repository,
-# restores the packed artifact from a local feed, and calls both a plain
-# entry point and the streaming session. No LD_LIBRARY_PATH, no engine
+# restores the packed artifact from a local feed, and calls manifest,
+# evaluation and streaming APIs. No LD_LIBRARY_PATH, no engine
 # build, nothing from the checkout on the loader path.
 #
 # published_artifacts.py covers all four languages. This stays separate
@@ -42,12 +42,39 @@ XML
 dotnet new console -o "$WORK/app" >/dev/null
 cat >"$WORK/app/Program.cs" <<'CS'
 using AgentControlSpec;
+using ResponsibleAI.AgentHooks;
+using System.Text.Json;
 
 // A plain entry point: proves the native library resolved at all.
 var versions = AcsManifest.SupportedVersions();
 if (versions.Count == 0)
 {
     throw new InvalidOperationException("no supported manifest versions");
+}
+
+// Older native builds expose manifest and streaming APIs but lack selector-aware evaluation.
+const string palette = """
+    agent_control_specification_version: "0.4.0-alpha.1"
+    policies:
+      palette:
+        type: test
+        verdict: {decision: transform, transform: {path: "$target.label", value: navy}}
+    intervention_points:
+      output: {policy_target: "$.output.content", policy: {id: palette}}
+    """;
+File.WriteAllText("palette.yaml", palette);
+using var hook = AcsInterceptor.FromPath("palette.yaml");
+using var policy = AcsPolicy.ActivateFromMemory(palette);
+var request = new AgentOutputRequest {
+    Timestamp = DateTimeOffset.UnixEpoch,
+    Output = new AgentOutput { Content = JsonSerializer.SerializeToElement(new { label = "blue" }) }
+};
+var response = HookSerializer.Serialize(await hook.OnOutputAsync(request));
+var transform = policy.Evaluate(request).Raw.GetProperty("transform");
+if ((string?)response["verdict"]?["transform"]?["output"]?["content"]?["label"] != "navy" ||
+    transform.GetProperty("output").GetProperty("content").GetProperty("label").GetString() != "navy")
+{
+    throw new InvalidOperationException("selected palette transform did not reach output.content");
 }
 
 // The streaming session: proves the engine was built with the feature
