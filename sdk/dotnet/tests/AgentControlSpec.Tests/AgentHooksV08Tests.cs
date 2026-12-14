@@ -494,5 +494,83 @@ public sealed class AgentHooksV08Tests : IDisposable
         Assert.Equal("runtime_error:policy_output_invalid", preToolVerdict.Reason);
     }
 
+    [Theory]
+    [InlineData("$.output", "$target.content.label")]
+    [InlineData("$.output.content", "$target.label")]
+    [InlineData("$.output.content", "$target")]
+    [InlineData("$snap.output[\"content\"].colors[0]", "$target.label")]
+    [InlineData("$.output_alias", "$target")]
+    [InlineData("$", "$target")]
+    public async Task PaletteTransformUsesEffectiveSelector(string selector, string edit)
+    {
+        var supported = selector is not ("$" or "$.output_alias");
+        var value = !supported ? """{"content":{"label":"navy"}}"""
+            : edit == "$target" ? """{"label":"navy"}""" : "\"navy\"";
+        var verdict = JsonSerializer.Serialize(new { decision = "transform", transform = new { path = edit, value = JsonNode.Parse(value) } });
+        var yaml = $$"""
+            agent_control_specification_version: "0.4.0-alpha.1"
+            policies:
+              palette:
+                type: test
+                verdict: {{verdict}}
+            intervention_points:
+              output:
+                policy_target: '{{selector}}'
+                policy: {id: palette}
+            """;
+        var parent = WriteManifest("palette.yaml", yaml);
+        var child = WriteManifest("child.yaml", """
+            agent_control_specification_version: "0.4.0-alpha.1"
+            extends: [./palette.yaml]
+            """);
+        var request = HookSerializer.Deserialize<AgentOutputRequest>(JsonNode.Parse("""
+            {"spec":"agent-hooks/0.8","timestamp":"2026-01-01T00:00:00Z","interception_point":"output",
+             "output":{"content":{"label":"blue","colors":[{"label":"blue"}]},"accent":"lime"},
+             "output_alias":{"label":"blue"}}
+            """)!.AsObject());
+        var original = HookSerializer.Serialize(request).ToJsonString();
+        var expected = JsonNode.Parse(original)!;
+        if (supported)
+        {
+            var output = expected["output"]!;
+            if (edit == "$target")
+                output["content"] = JsonNode.Parse(value);
+            else if (selector.EndsWith("[0]", StringComparison.Ordinal))
+                output["content"]!["colors"]![0]!["label"] = "navy";
+            else
+                output["content"]!["label"] = "navy";
+        }
+
+        string? observed = null;
+        using var host = AcsHostInterceptor.FromPath(child, policy: invocation =>
+        {
+            observed = (string?)JsonNode.Parse(invocation)!["input"]!["policy_target"]!["path"];
+            return verdict;
+        });
+        using var raw = AcsInterceptor.FromPath(child);
+        using var file = AcsPolicy.Activate(child);
+        using var memory = AcsPolicy.ActivateFromMemory(yaml);
+        File.Delete(parent);
+        var options = new BindingOptions { Name = "palette" };
+        var typedEmitter = HookEmitter.CreateBuilder().WithMode(EnforcementMode.Enforce).AddHook(host, options).Build();
+        var rawEmitter = HookEmitter.CreateBuilder().WithMode(EnforcementMode.Enforce).Use(raw, options).Build();
+        foreach (var emitter in new[] { typedEmitter, rawEmitter })
+        {
+            var result = await emitter.EmitAsync(request);
+            Assert.Equal(selector, observed);
+            Assert.Equal(supported, result.Proceeds);
+            Assert.True(JsonNode.DeepEquals(expected, HookSerializer.Serialize(result.Request)));
+            Assert.Equal(original, HookSerializer.Serialize(request).ToJsonString());
+        }
+        foreach (var result in new[] { file.Evaluate(request), memory.Evaluate(InterceptionPoint.Output, original) })
+        {
+            Assert.Equal(supported ? VerdictDecision.Transform : VerdictDecision.Deny, result.Decision);
+            if (supported)
+                Assert.True(JsonNode.DeepEquals(expected["output"], JsonNode.Parse(result.Raw.GetRawText())!["transform"]!["output"]));
+            else
+                Assert.Equal("runtime_error:policy_output_invalid", result.Reason);
+        }
+    }
+
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 }
