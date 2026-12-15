@@ -3,6 +3,7 @@
 // Activating a policy whose manifest and Rego are held in memory, which
 // is what a service keeping both in a database has instead of a path.
 
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ResponsibleAI.AgentHooks;
@@ -60,6 +61,45 @@ public sealed class AcsPolicyInMemoryTests
 
     private static HookVerdict Decide(ActivatedPolicy policy) =>
         policy.Evaluate(InterceptionPoint.Input, InputContext());
+
+    [Fact]
+    public void ExplicitSnapshotLimitAllowsHostOverheadWithoutChangingTheDefault()
+    {
+        const int defaultCap = 1024 * 1024;
+        var context = JsonNode.Parse(InputContext())!.AsObject();
+        context["extensions"] = new JsonObject { ["partner"] = new JsonObject { ["padding"] = "" } };
+        var padding = defaultCap - Encoding.UTF8.GetByteCount(context.ToJsonString());
+        context["extensions"]!["partner"]!["padding"] = new string('x', padding);
+        var request = context.ToJsonString();
+        context["host_context"] = new JsonObject { ["resource_id"] = "test-account" };
+        var snapshot = context.ToJsonString();
+        var bundles = Bundles("allow", "evaluated");
+        using var defaultPolicy = AcsPolicy.ActivateFromMemory(ManifestYaml, bundles);
+        using var boundedPolicy = AcsPolicy.ActivateFromMemory(ManifestYaml, bundles, defaultCap + 4096);
+
+        Assert.Equal(defaultCap, Encoding.UTF8.GetByteCount(request));
+        Assert.Equal("evaluated", defaultPolicy.Evaluate(InterceptionPoint.Input, request).Reason);
+        Assert.Equal("runtime_error:resource_limit_exceeded",
+            defaultPolicy.Evaluate(InterceptionPoint.Input, snapshot).Reason);
+        Assert.Equal("evaluated", boundedPolicy.Evaluate(InterceptionPoint.Input, snapshot).Reason);
+
+        context["extensions"]!["partner"]!["padding"] = new string('x', padding + 4096);
+        Assert.Equal("runtime_error:resource_limit_exceeded",
+            boundedPolicy.Evaluate(InterceptionPoint.Input, context.ToJsonString()).Reason);
+    }
+
+    [Fact]
+    public void ExplicitSnapshotLimitPreservesConfiguredAgentIdentity()
+    {
+        var manifest = ManifestYaml.Replace("$.input", "$snap.agent.id", StringComparison.Ordinal);
+        var bundles = Bundles("allow", "evaluated");
+        using var withIdentity = AcsPolicy.ActivateFromMemory(
+            manifest, bundles, 4096, agentId: "trusted-agent");
+        using var withoutIdentity = AcsPolicy.ActivateFromMemory(manifest, bundles, 4096);
+
+        Assert.Equal("evaluated", Decide(withIdentity).Reason);
+        Assert.Equal("runtime_error:path_missing", Decide(withoutIdentity).Reason);
+    }
 
     [Fact]
     public void ABundleHeldOnlyInMemoryDecides()

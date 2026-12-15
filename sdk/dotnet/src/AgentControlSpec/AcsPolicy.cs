@@ -89,6 +89,7 @@ public static class AcsPolicy
     /// evaluates, replacing whatever <c>bundle</c> path the manifest
     /// names. Null or empty activates the manifest as written.
     /// </param>
+    /// <param name="agentId">Trusted agent identity, if configured by the host.</param>
     /// <exception cref="AgentControlSpecNativeException">
     /// The manifest could not be parsed or readied, or a bundle names a
     /// policy the manifest does not declare as Rego. Carries the same
@@ -98,6 +99,24 @@ public static class AcsPolicy
         string manifestYaml,
         IReadOnlyDictionary<string, RegoBundle>? bundles = null,
         string? agentId = null)
+        => ActivateFromMemoryCore(manifestYaml, bundles, null, agentId);
+
+    /// <summary>Activate an in-memory policy with a positive cap on canonical snapshot bytes.</summary>
+    public static ActivatedPolicy ActivateFromMemory(
+        string manifestYaml,
+        IReadOnlyDictionary<string, RegoBundle>? bundles,
+        nuint maxSnapshotBytes,
+        string? agentId = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfZero(maxSnapshotBytes);
+        return ActivateFromMemoryCore(manifestYaml, bundles, maxSnapshotBytes, agentId);
+    }
+
+    private static ActivatedPolicy ActivateFromMemoryCore(
+        string manifestYaml,
+        IReadOnlyDictionary<string, RegoBundle>? bundles,
+        nuint? maxSnapshotBytes,
+        string? agentId)
     {
         ArgumentNullException.ThrowIfNull(manifestYaml);
         AcsVerdictAdapter.ValidateAgentId(agentId);
@@ -105,7 +124,7 @@ public static class AcsPolicy
             ? null
             : JsonSerializer.Serialize(bundles, RegoBundle.SerializerOptions);
         return ActivatedPolicy.FromHandle(
-            Native.PolicyActivateFromMemory(manifestYaml, bundlesJson),
+            Native.PolicyActivateFromMemory(manifestYaml, bundlesJson, maxSnapshotBytes),
             agentId);
     }
 }
