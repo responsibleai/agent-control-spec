@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -29,6 +30,22 @@ release_notes = _load_module("release_notes", "release-notes.py")
 
 
 class CheckVersionConsistencyTests(unittest.TestCase):
+    def test_dotnet_single_prerelease_labels_start_with_a_letter(self) -> None:
+        # NuGet Gallery checks each bound independently. A single prerelease
+        # label must start with a letter, even when the other bound is SemVer 2.
+        lock = (check_versions.ROOT / check_versions.DOTNET_CSPROJ).with_name(
+            "packages.lock.json"
+        )
+        dependencies = json.loads(lock.read_text(encoding="utf-8"))["dependencies"]
+        for packages in dependencies.values():
+            for name, package in packages.items():
+                if package["type"] != "Direct":
+                    continue
+                for bound in package["requested"].strip("[]()").split(","):
+                    _, _, label = bound.strip().partition("-")
+                    if label and "." not in label:
+                        self.assertRegex(label, r"^[a-zA-Z]", f"{name}: {bound}")
+
     def test_repo_versions_pass_all_and_track_checks(self) -> None:
         shared = check_versions.normalize(check_versions.read_versions()["Cargo.toml"])
         dotnet = check_versions.read_dotnet_version()
