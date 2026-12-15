@@ -33,7 +33,8 @@ environment:
    and `scripts/release-notes.py ".NET SDK <version>"`, then runs `dotnet-native`
    (including Windows CFG verification via `.cargo/config.toml`), `dotnet`
    (including packed `.nupkg` CFG verification against the staged DLL and
-   isolated `dotnet_package.sh` verification), and creates the GitHub Release
+   isolated `dotnet_package.sh` verification of the packed dependency bounds
+   and consumer runtime), and creates the GitHub Release
    (`--latest=false`) with `sbom-dotnet.spdx.json` attached.
 
    **Engine and security fixes:** NuGet embeds `agent_control_spec_ffi` built
@@ -208,7 +209,9 @@ has uploaded. Fix the cause and re-run the failed jobs from the Actions
 page; every leg skips a version that already exists on its registry,
 and the release job uploads the SBOMs to the release it finds. Do not
 re-tag: a tag that moved no longer matches the attestations and the
-published artifacts.
+published artifacts. If the package must change (for example, NuGet.org
+rejects its manifest), bump the affected track through a PR and use a new
+signed tag instead of re-running the old tag.
 
 When a published version must be withdrawn, mark it on each affected
 registry rather than deleting it. None of these steps removes the files from

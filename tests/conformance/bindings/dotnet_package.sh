@@ -25,6 +25,26 @@ set -euo pipefail
 FEED="${1:?usage: dotnet_package.sh <feed-directory> <package-version>}"
 VERSION="${2:?usage: dotnet_package.sh <feed-directory> <package-version>}"
 
+# Local restore accepts some dependency bounds that NuGet.org rejects on
+# upload: build metadata and single-part prereleases not starting with a letter.
+python3 - "$FEED/ResponsibleAI.AgentControlSpec.$VERSION.nupkg" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+from string import ascii_letters
+from zipfile import ZipFile
+
+with ZipFile(sys.argv[1]) as package:
+    with package.open("ResponsibleAI.AgentControlSpec.nuspec") as nuspec:
+        manifest = ET.parse(nuspec)
+
+for dependency in manifest.findall("./{*}metadata/{*}dependencies//{*}dependency"):
+    for bound in dependency.get("version", "").strip("[]()").split(","):
+        bound = bound.strip()
+        _, _, label = bound.partition("-")
+        if "+" in bound or (label and "." not in label and label[0] not in ascii_letters):
+            raise SystemExit(f"NuGet.org rejects {dependency.attrib['id']} dependency bound {bound!r}")
+PY
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
