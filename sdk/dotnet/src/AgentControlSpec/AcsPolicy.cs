@@ -15,7 +15,7 @@
 
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 
 namespace AgentControlSpec;
 
@@ -55,10 +55,11 @@ public static class AcsPolicy
     /// finished: a bundle whose load does not complete inside the deadline
     /// surfaces at the first evaluation instead.
     /// </exception>
-    public static ActivatedPolicy Activate(string manifestPath)
+    public static ActivatedPolicy Activate(string manifestPath, string? agentId = null)
     {
         ArgumentNullException.ThrowIfNull(manifestPath);
-        return ActivatedPolicy.FromHandle(Native.PolicyActivate(manifestPath));
+        AcsVerdictAdapter.ValidateAgentId(agentId);
+        return ActivatedPolicy.FromHandle(Native.PolicyActivate(manifestPath), agentId);
     }
 
     /// <summary>
@@ -95,14 +96,17 @@ public static class AcsPolicy
     /// </exception>
     public static ActivatedPolicy ActivateFromMemory(
         string manifestYaml,
-        IReadOnlyDictionary<string, RegoBundle>? bundles = null)
+        IReadOnlyDictionary<string, RegoBundle>? bundles = null,
+        string? agentId = null)
     {
         ArgumentNullException.ThrowIfNull(manifestYaml);
+        AcsVerdictAdapter.ValidateAgentId(agentId);
         var bundlesJson = bundles is null || bundles.Count == 0
             ? null
             : JsonSerializer.Serialize(bundles, RegoBundle.SerializerOptions);
         return ActivatedPolicy.FromHandle(
-            Native.PolicyActivateFromMemory(manifestYaml, bundlesJson));
+            Native.PolicyActivateFromMemory(manifestYaml, bundlesJson),
+            agentId);
     }
 }
 
@@ -162,21 +166,23 @@ public sealed class ActivatedPolicy : IDisposable
 {
     private readonly ActivatedPolicyHandle _handle;
     private readonly IReadOnlyList<InterceptionPoint> _points;
+    private readonly string? _agentId;
 
-    private ActivatedPolicy(ActivatedPolicyHandle handle)
+    private ActivatedPolicy(ActivatedPolicyHandle handle, string? agentId)
     {
         _handle = handle;
+        _agentId = agentId;
         // Read once: the bound set is fixed for the life of a policy
         // version, so re-crossing the boundary per query would buy
         // nothing.
         _points = ReadInterventionPoints(handle);
     }
 
-    internal static ActivatedPolicy FromHandle(ActivatedPolicyHandle handle)
+    internal static ActivatedPolicy FromHandle(ActivatedPolicyHandle handle, string? agentId = null)
     {
         try
         {
-            return new ActivatedPolicy(handle);
+            return new ActivatedPolicy(handle, agentId);
         }
         catch
         {
@@ -213,24 +219,35 @@ public sealed class ActivatedPolicy : IDisposable
     /// <exception cref="AgentControlSpecNativeException">
     /// The context is not a JSON object, or the boundary failed.
     /// </exception>
-    public Verdict Evaluate(InterceptionPoint point, string contextJson)
+    public HookVerdict Evaluate(InterceptionPoint point, string contextJson)
     {
         ArgumentNullException.ThrowIfNull(contextJson);
         ObjectDisposedException.ThrowIf(_handle.IsClosed, this);
-        var wire = Native.PolicyEvaluate(_handle, point.ToWireName(), contextJson);
-        var parsed = JsonNode.Parse(wire) as JsonObject
-            ?? throw new AgentControlSpecNativeException("engine returned a non-object verdict");
-        return Verdict.FromWire(parsed);
+        var wireName = InterceptionPointMetadata.Get(point).WireName;
+        var engineJson = AcsVerdictAdapter.PrepareEngineContextJson(contextJson, _agentId);
+        var wire = Native.PolicyEvaluate(_handle, wireName, engineJson);
+        return AcsVerdictAdapter.ToHookVerdict(point, contextJson, wire);
     }
 
     /// <summary>
-    /// Evaluates the intervention point the context declares.
+    /// Evaluates the intervention point a typed Agent Hooks 0.8 request declares.
     /// </summary>
-    /// <param name="context">The agent context.</param>
-    public Verdict Evaluate(AgentContext context)
+    /// <param name="request">The typed request.</param>
+    public HookVerdict Evaluate<TRequest>(TRequest request)
+        where TRequest : class, IAgentContext
     {
-        ArgumentNullException.ThrowIfNull(context);
-        return Evaluate(context.InterceptionPoint, context.Json.ToJsonString());
+        ArgumentNullException.ThrowIfNull(request);
+        ObjectDisposedException.ThrowIf(_handle.IsClosed, this);
+        var wireRequest = HookSerializer.Serialize(request);
+        var pointName = wireRequest["interception_point"]?.GetValue<string>();
+        if (!InterceptionPointMetadata.TryParse(pointName, out var point))
+        {
+            throw new AgentControlSpecNativeException(
+                $"request carries unknown interception_point '{pointName ?? "<null>"}'");
+        }
+        var engineJson = AcsVerdictAdapter.PrepareEngineContext(wireRequest, point, _agentId);
+        var wire = Native.PolicyEvaluate(_handle, InterceptionPointMetadata.Get(point).WireName, engineJson);
+        return AcsVerdictAdapter.ToHookVerdict(point, engineJson, wire);
     }
 
     private static IReadOnlyList<InterceptionPoint> ReadInterventionPoints(
@@ -243,13 +260,9 @@ public sealed class ActivatedPolicy : IDisposable
         {
             // A point this build of agent-hooks does not know is the
             // engine being ahead of the binding, not a corrupt manifest.
-            try
+            if (InterceptionPointMetadata.TryParse(name, out var point))
             {
-                points.Add(InterceptionPointExtensions.FromWireName(name));
-            }
-            catch (ArgumentException)
-            {
-                continue;
+                points.Add(point);
             }
         }
         return points;

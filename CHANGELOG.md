@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## .NET SDK 0.5.0-beta.1
+
+- **Breaking (.NET):** upgrade `ResponsibleAI.AgentHooks` to pure-managed
+  `[0.8.0-beta.1, 0.9.0-0)` (spec `0.8`). Replaces the 0.1 `AgentHooks`
+  `IInterceptor`/`Verdict`/`AgentContext` API with `ResponsibleAI.AgentHooks`
+  typed `IInterceptor` per-point hooks, `IHookInterceptor`, and `HookVerdict`.
+  ACS `$target` transforms translate fail-closed into Agent Hooks 0.8
+  whole-target replacements; request-supplied `agent` and `envelope.agent`
+  fields are always stripped on 0.8 request paths and an optional trusted
+  `agentId` parameter supplies host-configured `agent.id` for ACS policy
+  evaluation (including Cedar principal resolution, Rego rules, and
+  `$snap.agent` targets). Manifests expecting 0.1 `agent`/`session`/`sequence`
+  or string `input` fields must update for the 0.8 request shape (or pass
+  `agentId` for `$snap.agent`).
+- **Release pipeline:** publish `ResponsibleAI.AgentControlSpec` on its own
+  `v-dotnet-<version>` tag track without forcing lockstep version bumps on
+  the Rust, Python, and Node packages (which remain on `0.4.0-beta.2` and
+  Agent Hooks `0.1`).
+
 ## 0.4.0-beta.2
 
 - Windows MSVC builds enable Control Flow Guard (CFG). CI tests CFG metadata

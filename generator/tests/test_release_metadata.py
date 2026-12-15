@@ -3,6 +3,7 @@
 """Release metadata gates include the separate, unpublished generator."""
 
 import importlib.util
+import json
 import re
 from pathlib import Path
 
@@ -27,6 +28,7 @@ def copied_metadata(tmp_path):
     for relative in (
         "Cargo.lock",
         "sdk/python/Cargo.lock",
+        module.DOTNET_CSPROJ,
         *module.MATURIN_PIN_FILES,
         *module.SETUPTOOLS_PIN_FILES,
     ):
@@ -126,6 +128,59 @@ def test_floor_cannot_admit_sdk_without_authoring(tmp_path):
     )
     with pytest.raises(AssertionError, match="first authoring-enabled SDK"):
         module.read_versions()
+
+
+@pytest.mark.parametrize(
+    "relative,crate",
+    [
+        ("Cargo.lock", "agent-control-spec"),
+        ("Cargo.lock", "agent-control-spec-ffi"),
+        ("Cargo.lock", "agent-control-spec-node"),
+        ("sdk/python/Cargo.lock", "agent-control-spec"),
+        ("sdk/python/Cargo.lock", "agent-control-spec-py"),
+    ],
+)
+def test_stale_local_crate_is_rejected(tmp_path, capsys, relative, crate):
+    module = copied_metadata(tmp_path)
+    version = module.read_versions()["Cargo.toml"]
+    replace_once(
+        tmp_path / relative,
+        f'name = "{crate}"\nversion = "{version}"',
+        f'name = "{crate}"\nversion = "0.0.1"',
+    )
+    assert module.main() == 1
+    assert f"{relative} ({crate}): 0.0.1" in capsys.readouterr().out
+
+
+def test_registry_crate_neither_conflicts_with_nor_replaces_local_crate(tmp_path):
+    module = copied_metadata(tmp_path)
+    path = tmp_path / "Cargo.lock"
+    source = 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+    with path.open("a", encoding="utf-8") as lock:
+        lock.write(
+            f'\n[[package]]\nname = "agent-control-spec"\nversion = "0.0.1"\n{source}\n'
+        )
+    assert module.main() == 0
+    version = module.read_versions()["Cargo.toml"]
+    local = f'name = "agent-control-spec"\nversion = "{version}"'
+    replace_once(path, local, f"{local}\n{source}")
+    assert module.main() == 1
+
+
+@pytest.mark.parametrize("root_package", [False, True])
+def test_node_lock_version_drift_is_rejected(tmp_path, capsys, root_package):
+    module = copied_metadata(tmp_path)
+    path = tmp_path / "sdk/node/package-lock.json"
+    lock = json.loads(path.read_text(encoding="utf-8"))
+    entry = lock["packages"][""] if root_package else lock
+    entry["version"] = "0.0.1"
+    path.write_text(json.dumps(lock), encoding="utf-8")
+    key = "sdk/node/package-lock.json"
+    if root_package:
+        key += " (root package)"
+    assert checker().read_versions(root=tmp_path)[key] == "0.0.1"
+    assert module.main() == 1
+    assert "sdk/node/package-lock.json" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("relative", ["Cargo.lock", "sdk/python/Cargo.lock"])
