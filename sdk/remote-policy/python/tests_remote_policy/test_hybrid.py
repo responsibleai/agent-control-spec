@@ -870,6 +870,55 @@ def test_hosted_invalid_envelope_fails_closed_without_fallback(
     asyncio.run(scenario())
 
 
+def test_local_evaluators_keep_distinct_revisions_for_the_same_document() -> None:
+    async def scenario() -> None:
+        config = _make_store_config()
+        source = _make_source(config)
+        async with RemotePolicyClient.open(
+            config,
+            source_factory=lambda _cfg, _creds: source,
+            poller_factory=lambda cfg, src: PolicyPoller(cfg, src, clock=FakeClock()),
+        ) as store:
+            snapshot = store.get_policy("agent0")
+            origins = _stored(snapshot)
+            original = PinnedPolicyRef.from_snapshot(snapshot, stored_revisions=origins)
+            async with HybridPolicyEvaluator(
+                local_store=store, stored_revisions=origins
+            ) as first:
+                # A new admission reuses the document, not the old resource revision.
+                origins[snapshot.etag] = replace(
+                    origins[snapshot.etag], revision='"release+43&v=1"'
+                )
+                updated = PinnedPolicyRef.from_snapshot(
+                    snapshot, stored_revisions=origins
+                )
+                async with HybridPolicyEvaluator(
+                    local_store=store, stored_revisions=origins
+                ) as second:
+                    for evaluator, own, other in (
+                        (first, original, updated),
+                        (second, updated, original),
+                    ):
+                        with pytest.raises(PolicyRevisionMismatchError) as error:
+                            await evaluator.evaluate(
+                                mode="local",
+                                policy=other,
+                                point="pre_tool_call",
+                                context=_refund_context(25),
+                            )
+                        assert error.value.actual_revision == own.expected_revision
+                        result = await evaluator.evaluate(
+                            mode="local",
+                            policy=own,
+                            point="pre_tool_call",
+                            context=_refund_context(25),
+                        )
+                        assert result.decision is Decision.ALLOW
+                        assert result.policy_revision == own.expected_revision
+
+    asyncio.run(scenario())
+
+
 def test_local_failures_and_revision_drift_never_fall_back_to_hosted() -> None:
     async def scenario() -> None:
         clock = FakeClock()

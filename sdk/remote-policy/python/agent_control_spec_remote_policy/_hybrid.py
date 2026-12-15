@@ -7,11 +7,18 @@ This module is intentionally internal and is not re-exported from the public
 with Regorus) or ``EvaluationMode.HOSTED`` (calling Azure AI Content Safety
 Unified Moderate ``2026-10-15-preview`` against the same pinned policy).
 
-Modes never automatically fall back to each other. Hosted responses are
-validated fail-closed against the merged October ``2026-10-15-preview`` wire
-contract: strict JSON envelope, canonical ``AgentVerdict``, RFC 8785
-``requestBinding`` digest, and exact pinned policy/revision verification on
-``extensions.aacs.receipt.evaluatedPolicyLayers``.
+Modes never automatically fall back to each other. Local mode evaluates only a
+single cached ``PolicySnapshot`` and does not require the ``agent-hooks/0.1``
+context envelope. Hosted mode requires an ``agent-hooks/0.1`` context envelope
+and validates responses fail-closed against the October ``2026-10-15-preview``
+wire contract: strict JSON envelope, canonical ``AgentVerdict``, RFC 8785
+``requestBinding`` digest, exact pinned identity, revision, and (required for
+Foundry targets; checked when supplied for named policies) semantic digest
+verification on the single primary layer (``selected``/``namedPolicy``/``builtIn``)
+in ``extensions.aacs.receipt.evaluatedPolicyLayers``, and all-layer format,
+consistency, aggregate-decision, and single-policy ``transform`` checks.
+Matching the primary pin does not imply local/hosted decision parity when hosted
+evaluation also applies non-primary layers such as ``requiredPolicy``.
 """
 
 from __future__ import annotations
@@ -533,7 +540,11 @@ class StoredPolicyRevision:
 
 @dataclass(frozen=True, slots=True)
 class PinnedPolicyRef:
-    """Pinned policy identity and exact revision shared across local and hosted modes."""
+    """Pinned primary policy identity and exact revision shared across local and hosted modes.
+
+    Pins only the single primary policy layer (``selected``, ``namedPolicy``, or
+    ``builtIn``); it does not pin non-primary hosted layers such as ``requiredPolicy``.
+    """
 
     policy_id: str
     expected_revision: str
@@ -693,7 +704,12 @@ class EvaluatedPolicyLayer:
 
 @dataclass(frozen=True, slots=True)
 class HostedEvaluationReceipt:
-    """Validated ``extensions.aacs.receipt`` from Unified Moderate ``2026-10-15-preview``."""
+    """Validated ``extensions.aacs.receipt`` from Unified Moderate ``2026-10-15-preview``.
+
+    ``evaluated_policy_layers`` preserves every layer returned by the service
+    (the single pinned primary layer plus any non-primary layers such as
+    ``requiredPolicy``).
+    """
 
     receipt_version: str
     profile: Literal["namedPolicy", "foundryProject"]
@@ -715,7 +731,12 @@ class HostedEvaluationReceipt:
 
 @dataclass(frozen=True, slots=True)
 class HybridEvaluationResult:
-    """Normalized decision returned by both local and hosted evaluation modes."""
+    """Normalized decision returned by both local and hosted evaluation modes.
+
+    Top-level ``policy_resource_id``, ``policy_revision``, and
+    ``policy_semantic_digest`` identify the pinned primary policy layer; in
+    hosted mode, inspect ``receipt.evaluated_policy_layers`` for all layers.
+    """
 
     mode: EvaluationMode
     decision: Decision

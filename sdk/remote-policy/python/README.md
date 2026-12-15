@@ -370,10 +370,30 @@ optional, not a fallback for custom providers.
 ### Internal hybrid evaluator
 
 The private `_hybrid` module evaluates one explicit mode per call. Hosted mode
-checks the October Unified Moderate receipt before returning its verdict. A
-Foundry request uses the selected policy's full resource ID, exact revision
-and semantic digest. Named requests can pin a full policy ID; use the stable
-`service://aacs/policies/<name>` ID to pin a built-in. Errors never switch modes.
+requires an `agent-hooks/0.1` context envelope (`spec == "agent-hooks/0.1"` and
+matching `interception_point`) and checks the October Unified Moderate receipt
+(`extensions.aacs.receipt`) before returning its verdict. A Foundry request
+requires a `target_resource_id`, the selected policy's full ARM resource ID,
+exact revision, and `expected_semantic_digest`. Named requests send only
+`policyId` (a short policy name bound to the receipt's
+`authenticatedProducerResourceId`, a full ARM policy ID, or a built-in pinned
+with `service://aacs/policies/<name>`), always verify identity and exact
+revision, and verify `expected_semantic_digest` when supplied. Errors never
+switch modes.
+
+`PinnedPolicyRef` pins only the single primary policy layer (`selected`,
+`namedPolicy`, or `builtIn`). Hosted receipts may include additional non-primary
+layers (such as `requiredPolicy`) alongside that primary layer: `_hybrid`
+requires exactly one primary layer, verifies its pinned identity, revision, and
+(when required or supplied) semantic digest, validates every layer's wire
+format, rejects conflicting evaluations of the same policy resource ID, checks
+that the top-level verdict matches the most-restrictive aggregate across all
+layers (`deny` > `transform` > `allow`), and preserves every evaluated layer in
+`result.receipt.evaluated_policy_layers`. Non-primary layers are not pinned by
+`PinnedPolicyRef`; callers that require specific non-primary layers must inspect
+`result.receipt.evaluated_policy_layers`. Hosted mode rejects `transform`
+verdicts when multiple distinct policy identities are evaluated or at
+`agent_startup`/`agent_shutdown`.
 
 Local mode requires both a cached snapshot and an independent, trusted
 `stored_revisions` mapping from its strong document ETag to a
@@ -382,8 +402,12 @@ must obtain this association from the policy publisher when importing the
 artifact. Neither the cache's lease revision nor its ETag is an ARM revision.
 Do not derive the association from the evaluation request or authored manifest.
 `PinnedPolicyRef.from_snapshot` reads this same mapping. A refreshed document
-without a matching entry fails closed. Local mode evaluates only that snapshot;
-it does not reproduce additional policies the hosted profile may apply.
+without a matching entry fails closed. Local mode does not require the
+`agent-hooks/0.1` context envelope (`require_agent_hooks_envelope=False`) and
+evaluates only that single snapshot; matching the primary policy ID, revision,
+and (when supplied) semantic digest across `local` and `hosted` is not decision
+parity because hosted evaluation can also enforce additional server-side layers
+(such as `requiredPolicy`) that can deny even when the primary policy allows.
 
 ## Development and isolation checks
 
