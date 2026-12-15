@@ -3,8 +3,10 @@
 // Activating a policy whose manifest and Rego are held in memory, which
 // is what a service keeping both in a database has instead of a path.
 
+using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 using Xunit;
 
 namespace AgentControlSpec.Tests;
@@ -47,12 +49,17 @@ public sealed class AcsPolicyInMemoryTests
         };
 
     private static string InputContext() =>
-        new AgentContextBuilder(agentId: "a", framework: "test", sessionId: "s")
-            .Input("hello")
-            .Json
-            .ToJsonString();
+        HookSerializer.Serialize(new AgentInputRequest
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            Input = new AgentInput
+            {
+                Role = AgentInputRole.User,
+                Content = JsonSerializer.SerializeToElement("hello"),
+            },
+        }).ToJsonString();
 
-    private static Verdict Decide(ActivatedPolicy policy) =>
+    private static HookVerdict Decide(ActivatedPolicy policy) =>
         policy.Evaluate(InterceptionPoint.Input, InputContext());
 
     [Fact]
@@ -61,16 +68,16 @@ public sealed class AcsPolicyInMemoryTests
         const int defaultCap = 1024 * 1024;
         var context = JsonNode.Parse(InputContext())!.AsObject();
         context["extensions"] = new JsonObject { ["partner"] = new JsonObject { ["padding"] = "" } };
-        var padding = defaultCap - Canonical.Json(context).Length;
+        var padding = defaultCap - Encoding.UTF8.GetByteCount(context.ToJsonString());
         context["extensions"]!["partner"]!["padding"] = new string('x', padding);
-        var request = Canonical.Json(context);
+        var request = context.ToJsonString();
         context["host_context"] = new JsonObject { ["resource_id"] = "test-account" };
-        var snapshot = Canonical.Json(context);
+        var snapshot = context.ToJsonString();
         var bundles = Bundles("allow", "evaluated");
         using var defaultPolicy = AcsPolicy.ActivateFromMemory(ManifestYaml, bundles);
         using var boundedPolicy = AcsPolicy.ActivateFromMemory(ManifestYaml, bundles, defaultCap + 4096);
 
-        Assert.Equal(defaultCap, System.Text.Encoding.UTF8.GetByteCount(request));
+        Assert.Equal(defaultCap, Encoding.UTF8.GetByteCount(request));
         Assert.Equal("evaluated", defaultPolicy.Evaluate(InterceptionPoint.Input, request).Reason);
         Assert.Equal("runtime_error:resource_limit_exceeded",
             defaultPolicy.Evaluate(InterceptionPoint.Input, snapshot).Reason);
@@ -78,7 +85,20 @@ public sealed class AcsPolicyInMemoryTests
 
         context["extensions"]!["partner"]!["padding"] = new string('x', padding + 4096);
         Assert.Equal("runtime_error:resource_limit_exceeded",
-            boundedPolicy.Evaluate(InterceptionPoint.Input, Canonical.Json(context)).Reason);
+            boundedPolicy.Evaluate(InterceptionPoint.Input, context.ToJsonString()).Reason);
+    }
+
+    [Fact]
+    public void ExplicitSnapshotLimitPreservesConfiguredAgentIdentity()
+    {
+        var manifest = ManifestYaml.Replace("$.input", "$snap.agent.id", StringComparison.Ordinal);
+        var bundles = Bundles("allow", "evaluated");
+        using var withIdentity = AcsPolicy.ActivateFromMemory(
+            manifest, bundles, 4096, agentId: "trusted-agent");
+        using var withoutIdentity = AcsPolicy.ActivateFromMemory(manifest, bundles, 4096);
+
+        Assert.Equal("evaluated", Decide(withIdentity).Reason);
+        Assert.Equal("runtime_error:path_missing", Decide(withoutIdentity).Reason);
     }
 
     [Fact]
@@ -89,7 +109,7 @@ public sealed class AcsPolicyInMemoryTests
 
         var verdict = Decide(policy);
 
-        Assert.Equal(Decision.Allow, verdict.Decision);
+        Assert.Equal(VerdictDecision.Allow, verdict.Decision);
         Assert.Equal("permitted", verdict.Reason);
     }
 
@@ -114,7 +134,7 @@ public sealed class AcsPolicyInMemoryTests
 
         var verdict = Decide(policy);
 
-        Assert.Equal(Decision.Deny, verdict.Decision);
+        Assert.Equal(VerdictDecision.Deny, verdict.Decision);
         Assert.Equal("runtime_error:policy_output_invalid", verdict.Reason);
     }
 
@@ -205,7 +225,7 @@ public sealed class AcsPolicyInMemoryTests
 
             Assert.Equal(diskVerdict.Decision, memoryVerdict.Decision);
             Assert.Equal(diskVerdict.Reason, memoryVerdict.Reason);
-            Assert.Equal(Decision.Allow, memoryVerdict.Decision);
+            Assert.Equal(VerdictDecision.Allow, memoryVerdict.Decision);
         }
         finally
         {
@@ -255,7 +275,7 @@ public sealed class AcsPolicyInMemoryTests
         using var policy = AcsPolicy.ActivateFromMemory(
             ManifestYaml, Bundles("allow", "permitted"));
 
-        Assert.Equal(Decision.Allow, Decide(policy).Decision);
+        Assert.Equal(VerdictDecision.Allow, Decide(policy).Decision);
     }
 
     [Fact]

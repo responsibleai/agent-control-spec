@@ -943,19 +943,29 @@ DOTNET_PROGRAM = """
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentControlSpec;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 
 static string Check(Action f)
 {
     try { f(); return "ok"; } catch { return "rejected"; }
 }
 
+static (string Decision, string? Reason) VerdictOf(HookOutcome outcome)
+{
+    var body = ((HookOutcome.Responded)outcome).Body;
+    var verdict = body["verdict"]!.AsObject();
+    return (
+        verdict["decision"]!.GetValue<string>().ToLowerInvariant(),
+        verdict["reason"] is JsonValue r && r.TryGetValue(out string? s) ? s : null);
+}
+
+static HookCall Call(InterceptionPoint point, string json) =>
+    new(point, JsonNode.Parse(json)!.AsObject(), Timeout.InfiniteTimeSpan);
+
 var manifest = MANIFEST_PATH;
 using var interceptor = AcsInterceptor.FromPath(manifest);
-var allowCtx = new AgentContext(JsonNode.Parse(ALLOW_JSON)!.AsObject());
-var denyCtx = new AgentContext(JsonNode.Parse(DENY_JSON)!.AsObject());
-var allow = await interceptor.InterceptAsync(allowCtx);
-var deny = await interceptor.InterceptAsync(denyCtx);
+var allow = VerdictOf(await interceptor.InterceptAsync(Call(InterceptionPoint.Input, ALLOW_JSON)));
+var deny = VerdictOf(await interceptor.InterceptAsync(Call(InterceptionPoint.PreToolCall, DENY_JSON)));
 
 using var policy = AcsPolicy.Activate(manifest);
 var points = policy.InterventionPoints.Select(p => p.ToString().ToLowerInvariant()).ToList();
@@ -973,8 +983,7 @@ var completion = session.Finish();
 static (string, string?) Hook(AnnotatorDispatcher d)
 {
     using var i = AcsHostInterceptor.FromPath(HOOKS_MANIFEST, annotator: d);
-    var v = i.InterceptAsync(new AgentContext(JsonNode.Parse(ALLOW_JSON)!.AsObject())).AsTask().Result;
-    return (v.Decision.ToString().ToLowerInvariant(), v.Reason);
+    return VerdictOf(i.InterceptAsync(Call(InterceptionPoint.Input, ALLOW_JSON)).GetAwaiter().GetResult());
 }
 
 static object DependencyCase(string path, bool blocked)
@@ -1022,12 +1031,13 @@ static object DependencyCase(string path, bool blocked)
                 reason = output.GetProperty("basis").GetString(),
             });
         });
-    var context = new AgentContext(JsonNode.Parse(JsonSerializer.Serialize(new
+    var contextJson = JsonSerializer.Serialize(new
     {
         interception_point = "input", input = new { blocked },
-    }))!.AsObject());
-    var verdict = runtime.InterceptAsync(context).AsTask().Result;
-    return new { calls, judge, decision = verdict.Decision.ToString().ToLowerInvariant(), reason = verdict.Reason };
+    });
+    var (decision, reason) = VerdictOf(
+        runtime.InterceptAsync(Call(InterceptionPoint.Input, contextJson)).GetAwaiter().GetResult());
+    return new { calls, judge, decision, reason };
 }
 
 var supportedVersions = AcsManifest.SupportedVersions().OrderBy(v => v, StringComparer.Ordinal).ToList();
@@ -1060,12 +1070,11 @@ using var residue = new StreamSession(SafetyLevel.Blocking, responseTasks: ["pii
 residue.ObserveText(StreamSourceType.ModelGenerated, "hello");
 var residueDone = residue.Finish();
 
-var bigCtx = new AgentContext(JsonNode.Parse(BIG_CTX)!.AsObject());
 using var limDefault = AcsHostInterceptor.FromPath(HOOKS_MANIFEST, annotator: (_, _, _) => SEV1);
 using var limCapped = AcsHostInterceptor.FromPath(
     HOOKS_MANIFEST, annotator: (_, _, _) => SEV1, limits: SMALL_CAP);
-var limDefaultVerdict = limDefault.InterceptAsync(bigCtx).AsTask().Result;
-var limCappedVerdict = limCapped.InterceptAsync(bigCtx).AsTask().Result;
+var limDefaultVerdict = VerdictOf(limDefault.InterceptAsync(Call(InterceptionPoint.Input, BIG_CTX)).GetAwaiter().GetResult());
+var limCappedVerdict = VerdictOf(limCapped.InterceptAsync(Call(InterceptionPoint.Input, BIG_CTX)).GetAwaiter().GetResult());
 
 Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?>
 {
@@ -1088,8 +1097,8 @@ Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?>
     ["artifacts_good_rego"] = artGood.Count,
     ["artifacts_bad_rego"] = artBad.Count,
     ["artifacts_bad_rego_code"] = artBad.Count > 0 ? artBad[0].Code : null,
-    ["limits_default_decision"] = limDefaultVerdict.Decision.ToString().ToLowerInvariant(),
-    ["limits_capped_decision"] = limCappedVerdict.Decision.ToString().ToLowerInvariant(),
+    ["limits_default_decision"] = limDefaultVerdict.Decision,
+    ["limits_capped_decision"] = limCappedVerdict.Decision,
     ["limits_capped_reason"] = limCappedVerdict.Reason,
     ["residue_kind"] = residueDone.Reason.Kind,
     ["residue_reason"] = residueDone.Reason.Reason,
@@ -1105,8 +1114,8 @@ Console.WriteLine(JsonSerializer.Serialize(new Dictionary<string, object?>
     ["validate_good"] = Check(() => AcsManifest.Validate(File.ReadAllText(manifest))),
     ["validate_bad"] = Check(() => AcsManifest.Validate(BAD_JSON)),
     ["interceptor_name"] = interceptor.Name,
-    ["allow_decision"] = allow.Decision.ToString().ToLowerInvariant(),
-    ["deny_decision"] = deny.Decision.ToString().ToLowerInvariant(),
+    ["allow_decision"] = allow.Decision,
+    ["deny_decision"] = deny.Decision,
     ["deny_reason"] = deny.Reason,
     ["binds_input"] = points.Contains("input"),
     ["activated_allow_decision"] = activated.Decision.ToString().ToLowerInvariant(),

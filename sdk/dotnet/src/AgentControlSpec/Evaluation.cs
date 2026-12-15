@@ -8,7 +8,7 @@
 // that are noted where they are made.
 
 using System.Text.Json.Nodes;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 
 namespace AgentControlSpec;
 
@@ -17,18 +17,22 @@ internal sealed class Evaluation
     private readonly InterceptorHandle _handle;
     private readonly object _owner;
     private readonly int _maxConcurrency;
+    private readonly string? _agentId;
     private int _inFlight;
     private volatile bool _disposed;
 
     /// <param name="handle">The native interceptor.</param>
     /// <param name="owner">The wrapper, named by <see cref="ObjectDisposedException"/>.</param>
     /// <param name="maxConcurrency">Evaluations allowed in flight at once.</param>
-    internal Evaluation(InterceptorHandle handle, object owner, int maxConcurrency)
+    /// <param name="agentId">Optional trusted agent identifier injected for Cedar principal resolution.</param>
+    internal Evaluation(InterceptorHandle handle, object owner, int maxConcurrency, string? agentId = null)
     {
         CheckMaxConcurrency(maxConcurrency);
+        AcsVerdictAdapter.ValidateAgentId(agentId);
         _handle = handle;
         _owner = owner;
         _maxConcurrency = maxConcurrency;
+        _agentId = agentId;
     }
 
     internal InterceptorHandle Handle => _handle;
@@ -65,30 +69,58 @@ internal sealed class Evaluation
         _handle.Dispose();
     }
 
+    /// <exception cref="ArgumentNullException"><paramref name="request"/> is null.</exception>
     /// <exception cref="ObjectDisposedException">The wrapper was disposed.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled.</exception>
     /// <exception cref="AgentControlSpecNativeException">A boundary problem, not a policy outcome.</exception>
-    internal async ValueTask<Verdict> InterceptAsync(AgentContext context, CancellationToken ct)
+    internal async Task<TResponse> InterceptTypedAsync<TRequest, TResponse>(
+        InterceptionPoint point,
+        TRequest request,
+        CancellationToken ct)
+        where TRequest : class
     {
+        ArgumentNullException.ThrowIfNull(request);
         ThrowIfDisposed();
         ct.ThrowIfCancellationRequested();
 
-        // Serialize on the caller's thread so a context that cannot be
-        // serialized fails here, before any thread is taken.
-        var json = context.Json.ToJsonString();
+        // Serialize on the caller's thread so a request that cannot be
+        // serialized fails here, before any thread or capacity slot is taken.
+        var wireRequest = HookSerializer.Serialize(request);
+        var engineJson = AcsVerdictAdapter.PrepareEngineContext(wireRequest, point, _agentId);
 
-        // Admission is a counter, not a queue: a call past the cap is
-        // denied at once with the reason spec/reserved-reasons.json
-        // registers for the ACS async adapter, as the Node and Python
-        // bindings do. Nothing else is minted here; a timeout is the
-        // emitter's to record.
         if (!TryAdmit())
         {
-            return Verdict.Deny(
-                "runtime_error:acs_async_capacity_exceeded",
-                $"ACS interceptor already has {_maxConcurrency} evaluation(s) in flight (maxConcurrency); this call was denied without evaluation");
+            return AcsVerdictAdapter.CapacityExceededTypedResponse<TResponse>(_maxConcurrency);
         }
 
+        var wire = await RunNativeInterceptAsync(engineJson, ct).ConfigureAwait(false);
+        return AcsVerdictAdapter.ToTypedResponse<TResponse>(point, wireRequest, wire);
+    }
+
+    /// <exception cref="ArgumentNullException"><paramref name="call"/> is null.</exception>
+    /// <exception cref="ObjectDisposedException">The wrapper was disposed.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was cancelled.</exception>
+    /// <exception cref="AgentControlSpecNativeException">A boundary problem, not a policy outcome.</exception>
+    internal async Task<HookOutcome> InterceptRawAsync(HookCall call, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(call);
+        ArgumentNullException.ThrowIfNull(call.Request);
+        ThrowIfDisposed();
+        ct.ThrowIfCancellationRequested();
+
+        var engineJson = AcsVerdictAdapter.PrepareEngineContext(call.Request, call.Point, _agentId);
+
+        if (!TryAdmit())
+        {
+            return AcsVerdictAdapter.CapacityExceededWireResponse(_maxConcurrency);
+        }
+
+        var wire = await RunNativeInterceptAsync(engineJson, ct).ConfigureAwait(false);
+        return AcsVerdictAdapter.ToWireResponse(call.Point, call.Request, wire);
+    }
+
+    private async Task<string> RunNativeInterceptAsync(string engineJson, CancellationToken ct)
+    {
         // A thread of its own, not a pool thread: an abandoned call blocks
         // until its dispatchers return, and enough of them on the shared
         // pool would starve the continuation that fails closed on the
@@ -107,7 +139,7 @@ internal sealed class Evaluation
                 {
                     try
                     {
-                        return Native.Intercept(_handle, json);
+                        return Native.Intercept(_handle, engineJson);
                     }
                     finally
                     {
@@ -125,10 +157,9 @@ internal sealed class Evaluation
             throw;
         }
 
-        string wire;
         try
         {
-            wire = await work.WaitAsync(ct).ConfigureAwait(false);
+            return await work.WaitAsync(ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -141,9 +172,5 @@ internal sealed class Evaluation
                 TaskScheduler.Default);
             throw;
         }
-
-        var parsed = JsonNode.Parse(wire) as JsonObject
-            ?? throw new AgentControlSpecNativeException("engine returned a non-object verdict");
-        return Verdict.FromWire(parsed);
     }
 }

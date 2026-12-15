@@ -5,8 +5,9 @@
 // interceptor registers cleanly with an agent-hooks emitter.
 
 using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 using Xunit;
 
 namespace AgentControlSpec.Tests;
@@ -16,36 +17,62 @@ public sealed class AcsInterceptorTests
     private static readonly string Manifest =
         Path.Combine(AppContext.BaseDirectory, "fixtures", "manifest.yaml");
 
-    private static AgentContextBuilder Builder() =>
-        new(agentId: "a", framework: "test", sessionId: "s");
+    private static AgentInputRequest InputRequest(string text) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        Input = new AgentInput
+        {
+            Role = AgentInputRole.User,
+            Content = JsonSerializer.SerializeToElement(text),
+        },
+    };
+
+    private static PreToolCallRequest PreToolRequest(string id, string name, JsonObject args) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        ToolCall = new ToolCall { Id = id, Name = name, Args = args },
+    };
+
+    private static PostToolCallRequest PostToolRequest(string id, string name, JsonObject args, string value) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        ToolCall = new ToolCall { Id = id, Name = name, Args = args },
+        ToolResult = new ToolResult { Value = JsonSerializer.SerializeToElement(value), IsError = false },
+    };
+
+    private static AgentOutputRequest OutputRequest(string text) => new()
+    {
+        Timestamp = DateTimeOffset.UtcNow,
+        Output = new AgentOutput { Content = JsonSerializer.SerializeToElement(text) },
+    };
 
     [Fact]
     public async Task AllowPolicyPermitsInput()
     {
         using var acs = AcsInterceptor.FromPath(Manifest);
-        var verdict = await acs.InterceptAsync(Builder().Input("hello"));
-        Assert.Equal(Decision.Allow, verdict.Decision);
+        var response = await acs.OnInputAsync(InputRequest("hello"));
+        Assert.IsType<AllowVerdict>(response.Verdict);
     }
 
     [Fact]
     public async Task DenyPolicyBlocksToolCallWithReason()
     {
         using var acs = AcsInterceptor.FromPath(Manifest);
-        var ctx = Builder().PreToolCall("t1", "search", new JsonObject { ["q"] = "x" });
-        var verdict = await acs.InterceptAsync(ctx);
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.Equal("blocked_by_policy", verdict.Reason);
-        Assert.Null(verdict.Approval);
+        var response = await acs.OnPreToolCallAsync(
+            PreToolRequest("t1", "search", new JsonObject { ["q"] = "x" }));
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.Equal("blocked_by_policy", deny.Reason);
+        Assert.Null(deny.Approval);
     }
 
     [Fact]
     public async Task ApprovalCarryingDenyIsLiftable()
     {
         using var acs = AcsInterceptor.FromPath(Manifest);
-        var verdict = await acs.InterceptAsync(Builder().Output("final answer"));
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.Equal("requires_human", verdict.Reason);
-        Assert.NotNull(verdict.Approval);
+        var response = await acs.OnOutputAsync(OutputRequest("final answer"));
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.Equal("requires_human", deny.Reason);
+        Assert.NotNull(deny.Approval);
     }
 
     [Fact]
@@ -56,7 +83,7 @@ public sealed class AcsInterceptorTests
         acs.Dispose();
 
         await Assert.ThrowsAsync<ObjectDisposedException>(
-            async () => await acs.InterceptAsync(Builder().Input("hello")));
+            async () => await acs.OnInputAsync(InputRequest("hello")));
         Assert.Throws<ObjectDisposedException>(() => acs.Name);
     }
 
@@ -75,7 +102,7 @@ public sealed class AcsInterceptorTests
             {
                 try
                 {
-                    await acs.InterceptAsync(Builder().Input("hello"));
+                    await acs.OnInputAsync(InputRequest("hello"));
                 }
                 catch (ObjectDisposedException)
                 {
@@ -93,12 +120,10 @@ public sealed class AcsInterceptorTests
     public async Task EngineFailureFailsClosedAsRuntimeErrorDeny()
     {
         using var acs = AcsInterceptor.FromPath(Manifest);
-        var b = Builder();
-        b.PreToolCall("t1", "search", new JsonObject { ["q"] = "x" });
-        var ctx = b.PostToolCall("t1", "search", new JsonObject { ["q"] = "x" }, "r");
-        var verdict = await acs.InterceptAsync(ctx);
-        Assert.Equal(Decision.Deny, verdict.Decision);
-        Assert.StartsWith("runtime_error:", verdict.Reason);
+        var response = await acs.OnPostToolCallAsync(
+            PostToolRequest("t1", "search", new JsonObject { ["q"] = "x" }, "r"));
+        var deny = Assert.IsType<DenyVerdict>(response.Verdict);
+        Assert.StartsWith("runtime_error:", deny.Reason);
     }
 
     [Fact]
@@ -154,13 +179,13 @@ public sealed class AcsInterceptorTests
                     finished.Set();
                     return """{"decision":"allow"}""";
                 });
-            var ctx = Builder().Input("hello");
+            var req = InputRequest("hello");
 
             // Cancel only once the dispatcher is known to be blocked, so
             // the test measures the wait ending and not a work item that
             // never started.
             using var cts = new CancellationTokenSource();
-            var call = interceptor.InterceptAsync(ctx, cts.Token).AsTask();
+            var call = interceptor.OnInputAsync(req, cts.Token);
             Assert.True(inDispatcher.Wait(TimeSpan.FromSeconds(10)), "the dispatcher never ran");
             var sw = Stopwatch.StartNew();
             cts.Cancel();
@@ -173,7 +198,7 @@ public sealed class AcsInterceptorTests
 
             // A token already cancelled never reaches the engine.
             await Assert.ThrowsAnyAsync<OperationCanceledException>(
-                async () => await interceptor.InterceptAsync(ctx, new CancellationToken(canceled: true)));
+                async () => await interceptor.OnInputAsync(req, new CancellationToken(canceled: true)));
             Assert.Equal(1, Volatile.Read(ref calls));
 
             release.Set();
@@ -198,25 +223,42 @@ public sealed class AcsInterceptorTests
     [Fact]
     public async Task RegistersWithAnAgentHooksEmitterEndToEnd()
     {
-        // The agent-hooks emitter needs its own native library
-        // (agent_hooks_ffi). The ResponsibleAI.AgentHooks package ships
-        // it under runtimes/<rid>/native and the test host resolves it
-        // through the package's deps.json, so the test runs wherever the
-        // package restores. A missing library fails here with
-        // DllNotFoundException instead of passing with the body skipped.
         using var acs = AcsInterceptor.FromPath(Manifest, name: "acs");
-        var emitter = new InterceptionEmitter(EnforcementMode.Enforce);
-        emitter.Register(acs, "acs");
-        var b = Builder();
+        var emitter = HookEmitter.CreateBuilder()
+            .WithMode(EnforcementMode.Enforce)
+            .AddHook(acs, new BindingOptions { Name = "acs" })
+            .Build();
 
-        var allowed = await emitter.EmitUncheckedAsync(b.Input("hello"));
-        Assert.Equal(Decision.Allow, allowed.Verdict.Decision);
+        var allowed = await emitter.EmitAsync(InputRequest("hello"));
+        Assert.True(allowed.Proceeds);
+        Assert.Equal(VerdictDecision.Allow, allowed.Verdict.Decision);
 
-        var denied = await emitter.EmitUncheckedAsync(
-            b.PreToolCall("t1", "search", new JsonObject { ["q"] = "x" }));
-        Assert.Equal(Decision.Deny, denied.Verdict.Decision);
+        var denied = await emitter.EmitAsync(
+            PreToolRequest("t1", "search", new JsonObject { ["q"] = "x" }));
+        Assert.False(denied.Proceeds);
+        Assert.Equal(VerdictDecision.Deny, denied.Verdict.Decision);
         Assert.Equal("blocked_by_policy", denied.Verdict.Reason);
-        Assert.Equal(0, denied.DecidedBy);
-        Assert.Equal("jcs-sha256", denied.IdentityProvider);
+        Assert.Equal(0, denied.Record.DecidedBy);
+        Assert.Equal("jcs-sha256", denied.Record.IdentityProvider);
+    }
+
+    [Fact]
+    public async Task RegistersAsRawHookInterceptorWithAnAgentHooksEmitter()
+    {
+        using var acs = AcsInterceptor.FromPath(Manifest, name: "acs");
+        var emitter = HookEmitter.CreateBuilder()
+            .WithMode(EnforcementMode.Enforce)
+            .Use(acs, new BindingOptions { Name = "acs" })
+            .Build();
+
+        var allowed = await emitter.EmitAsync(InputRequest("hello"));
+        Assert.True(allowed.Proceeds);
+        Assert.Equal(VerdictDecision.Allow, allowed.Verdict.Decision);
+
+        var denied = await emitter.EmitAsync(
+            PreToolRequest("t1", "search", new JsonObject { ["q"] = "x" }));
+        Assert.False(denied.Proceeds);
+        Assert.Equal(VerdictDecision.Deny, denied.Verdict.Decision);
+        Assert.Equal("blocked_by_policy", denied.Verdict.Reason);
     }
 }

@@ -3,7 +3,9 @@
 // The activated-policy contract: a policy version readied once, then
 // evaluated by name, concurrently, until the host releases it.
 
-using AgentHooks;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using ResponsibleAI.AgentHooks;
 using Xunit;
 
 namespace AgentControlSpec.Tests;
@@ -13,23 +15,42 @@ public sealed class AcsPolicyTests
     private static readonly string Manifest =
         Path.Combine(AppContext.BaseDirectory, "fixtures", "manifest.yaml");
 
-    private static AgentContextBuilder Builder() =>
-        new(agentId: "a", framework: "test", sessionId: "s");
-
-    private static string Context(InterceptionPoint point)
+    private static string Context(InterceptionPoint point) => point switch
     {
-        var b = Builder();
-        AgentContext ctx = point switch
+        InterceptionPoint.Input => HookSerializer.Serialize(new AgentInputRequest
         {
-            InterceptionPoint.Input => b.Input("hello"),
-            InterceptionPoint.Output => b.Output("final answer"),
-            InterceptionPoint.PreToolCall =>
-                b.PreToolCall("t1", "search", new System.Text.Json.Nodes.JsonObject { ["q"] = "x" }),
-            InterceptionPoint.AgentStartup => b.AgentStartup(["search"]),
-            _ => throw new ArgumentOutOfRangeException(nameof(point)),
-        };
-        return ctx.Json.ToJsonString();
-    }
+            Timestamp = DateTimeOffset.UtcNow,
+            Input = new AgentInput
+            {
+                Role = AgentInputRole.User,
+                Content = JsonSerializer.SerializeToElement("hello"),
+            },
+        }).ToJsonString(),
+        InterceptionPoint.Output => HookSerializer.Serialize(new AgentOutputRequest
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            Output = new AgentOutput
+            {
+                Content = JsonSerializer.SerializeToElement("final answer"),
+            },
+        }).ToJsonString(),
+        InterceptionPoint.PreToolCall => HookSerializer.Serialize(new PreToolCallRequest
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            ToolCall = new ToolCall
+            {
+                Id = "t1",
+                Name = "search",
+                Args = new JsonObject { ["q"] = "x" },
+            },
+        }).ToJsonString(),
+        InterceptionPoint.AgentStartup => HookSerializer.Serialize(new AgentStartupRequest
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            AgentInit = new AgentInit { ToolsRegistered = ["search"] },
+        }).ToJsonString(),
+        _ => throw new ArgumentOutOfRangeException(nameof(point)),
+    };
 
     [Fact]
     public void ActivateThenEvaluateReturnsAVerdict()
@@ -37,12 +58,23 @@ public sealed class AcsPolicyTests
         using var policy = AcsPolicy.Activate(Manifest);
 
         var allowed = policy.Evaluate(InterceptionPoint.Input, Context(InterceptionPoint.Input));
-        Assert.Equal(Decision.Allow, allowed.Decision);
+        Assert.Equal(VerdictDecision.Allow, allowed.Decision);
 
         var denied = policy.Evaluate(
             InterceptionPoint.PreToolCall, Context(InterceptionPoint.PreToolCall));
-        Assert.Equal(Decision.Deny, denied.Decision);
+        Assert.Equal(VerdictDecision.Deny, denied.Decision);
         Assert.Equal("blocked_by_policy", denied.Reason);
+
+        var typedAllowed = policy.Evaluate(new AgentInputRequest
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            Input = new AgentInput
+            {
+                Role = AgentInputRole.User,
+                Content = JsonSerializer.SerializeToElement("hello"),
+            },
+        });
+        Assert.Equal(VerdictDecision.Allow, typedAllowed.Decision);
     }
 
     [Fact]
@@ -71,7 +103,7 @@ public sealed class AcsPolicyTests
         var verdict = policy.Evaluate(
             InterceptionPoint.AgentStartup, Context(InterceptionPoint.AgentStartup));
 
-        Assert.Equal(Decision.Deny, verdict.Decision);
+        Assert.Equal(VerdictDecision.Deny, verdict.Decision);
         Assert.StartsWith("runtime_error:", verdict.Reason);
     }
 
@@ -121,10 +153,10 @@ public sealed class AcsPolicyTests
             for (var i = 0; i < PerThread; i++)
             {
                 Assert.Equal(
-                    Decision.Allow,
+                    VerdictDecision.Allow,
                     policy.Evaluate(InterceptionPoint.Input, input).Decision);
                 Assert.Equal(
-                    Decision.Deny,
+                    VerdictDecision.Deny,
                     policy.Evaluate(InterceptionPoint.PreToolCall, toolCall).Decision);
             }
         });
