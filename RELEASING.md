@@ -1,14 +1,54 @@
 # Releasing
 
-One tag releases the runtime packages listed below together. The optional
-generator shares their version number and CI consistency checks, but is outside
-the tag's publication set. The tag workflow does not publish the generator.
+Two tag tracks share `.github/workflows/release.yml` and the `release`
+environment:
 
-1. Bump the version on every surface (workspace `Cargo.toml` + `Cargo.lock`,
+- **Shared track (`v<version>`, e.g. `v0.4.0-beta.2`)**: releases crates.io
+  `agent-control-spec`, PyPI `agent-control-spec` and optional
+  `agent-control-spec-remote-policy`, and npm `@responsibleai/agent-control-spec`
+  plus its platform packages together. The optional generator shares their
+  version number and CI consistency checks, but is outside the tag's
+  publication set.
+- **Independent .NET track (`v-dotnet-<version>`, e.g. `v-dotnet-0.5.0-beta.1`)**:
+  releases only NuGet `ResponsibleAI.AgentControlSpec` (with all five RID
+  native `agent_control_spec_ffi` binaries, CFG verification, isolated
+  package smoke test, SBOM, and provenance attestation) without republishing
+  Rust, Python, or Node. This lets the .NET SDK adopt newer
+  `ResponsibleAI.AgentHooks` releases (such as `0.8.0-beta.1`) independently.
+
+## Independent .NET release (`v-dotnet-<version>`)
+
+1. Bump `<Version>` in `sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj`
+   and add a `## .NET SDK <version>` section in `CHANGELOG.md` through a PR.
+2. Dry-run on `main`: Actions → release → Run workflow (`track: dotnet`,
+   `dry_run: true`, `expected_version: <version>`).
+3. Tag the merged commit and push:
+
+   ```bash
+   git tag -s v-dotnet-<version> -m "ResponsibleAI.AgentControlSpec <version>"
+   git push origin v-dotnet-<version>
+   ```
+
+   Preflight checks `scripts/check-version-consistency.py --track dotnet --release-tag v-dotnet-<version>`
+   and `scripts/release-notes.py ".NET SDK <version>"`, then runs `dotnet-native`
+   (including Windows CFG verification via `.cargo/config.toml`), `dotnet`
+   (including packed `.nupkg` CFG verification against the staged DLL and
+   isolated `dotnet_package.sh` verification), and creates the GitHub Release
+   (`--latest=false`) with `sbom-dotnet.spdx.json` attached.
+
+   **Engine and security fixes:** NuGet embeds `agent_control_spec_ffi` built
+   from `engine/` and `sdk/ffi/` at the tagged commit. A shared `v<version>`
+   tag skips the `.NET` jobs, so any shared release that changes `engine/` or
+   `sdk/ffi/` — and always a security fix — also needs a matching
+   `v-dotnet-<version>` release. Likewise, check whether a withdrawal on one
+   track applies to the other.
+
+## Shared release (`v<version>`)
+
+1. Bump the version on every shared surface (workspace `Cargo.toml` + `Cargo.lock`,
    `sdk/python/{Cargo.toml,pyproject.toml,Cargo.lock}`,
    `sdk/node/package.json` + `npm/*/package.json` + `package-lock.json`
    (top-level and root package versions),
-   `sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj`,
    `generator/pyproject.toml`, `sdk/remote-policy/python/pyproject.toml`) and add a
    `CHANGELOG.md` entry, through a PR. Python's `__version__` is NOT on
    that list and must not be added to it: it is read from the installed
@@ -24,16 +64,15 @@ the tag's publication set. The tag workflow does not publish the generator.
    Windows MSVC builds enable CFG via `.cargo/config.toml`. The native
    release gate checks the PE header flags, load-config metadata, and
    function-table bounds. It does not inspect every indirect-call site or
-   prove that all call sites are instrumented. After packing, a second gate
-   checks the exact `win-x64` NuGet payload and its hash against the staged DLL. Keep both
-   gates before publication; do not override the target's Rust flags.
-2. Dry-run: Actions → release → Run workflow (`dry_run: true`). Builds
-   everything, packs the npm tarballs with the publish-time manifest
-   edits, and produces SBOMs; attests and uploads nothing. A manual run
-   is always a dry run: the workflow's preflight job refuses
-   `dry_run: false` with an error, so the only path to the registries
-   is a tag push. The `release` environment admits `main` and `v*`
-   tags only, so a dry run from a feature branch stops at that gate.
+   prove that all call sites are instrumented. Keep the CFG gates before
+   publication; do not override the target's Rust flags.
+2. Dry-run: Actions → release → Run workflow (`track: shared` or `track: all`,
+   `dry_run: true`). Builds the selected track, packs the npm tarballs with the
+   publish-time manifest edits, and produces SBOMs; attests and uploads nothing.
+   A manual run is always a dry run: the workflow's preflight job refuses
+   `dry_run: false` with an error, so the only path to the registries is a tag
+   push. The `release` environment admits `main` and `v*` tags only, so a dry
+   run from a feature branch stops at that gate.
 3. Tag the merged commit and push:
 
    ```bash
@@ -41,20 +80,21 @@ the tag's publication set. The tag workflow does not publish the generator.
    git push origin v<version>
    ```
 
-   The tag name must be `v` plus the version every manifest carries.
-   The preflight job runs `scripts/check-version-consistency.py` and
+   The tag name must be `v` plus the version every shared manifest carries.
+   The preflight job runs `scripts/check-version-consistency.py --track shared --release-tag v<version>` and
    fails the whole run when the tag disagrees with it, or when
    `CHANGELOG.md` has no `## <version>` section (the release notes
    come from that section through `scripts/release-notes.py`).
 
-4. The tag run publishes: crates.io `agent-control-spec`, PyPI
-   `agent-control-spec` and optional `agent-control-spec-remote-policy`,
+4. The shared tag run publishes: crates.io `agent-control-spec`, PyPI
+   `agent-control-spec` and optional `agent-control-spec-remote-policy`, and
    npm `@responsibleai/agent-control-spec` plus the five platform
-   packages under `sdk/node/npm/`, NuGet `ResponsibleAI.AgentControlSpec`.
+   packages under `sdk/node/npm/`. (NuGet `ResponsibleAI.AgentControlSpec`
+   publishes on its independent `v-dotnet-<version>` track above.)
    Each artifact carries the LICENSE text and a build provenance
    attestation; the npm attestation covers the exact tarballs the
    workflow publishes. A final job creates the GitHub Release for the
-   tag (pre-release when the version has a hyphen) with the five SBOMs
+   tag (pre-release when the version has a hyphen) with the four shared SBOMs
    attached. All legs are idempotent: already-published versions are
    skipped and an existing release gets its SBOMs re-uploaded, so a
    re-run after a partial failure is safe.
@@ -162,20 +202,22 @@ reference change must update that file in the same PR
 
 ## Partial failure, re-run and yank
 
-The four publish legs run in parallel and one can fail after another
+The publish legs run in parallel (three on a shared `v<version>` tag, one
+on a `v-dotnet-<version>` tag) and one can fail after another
 has uploaded. Fix the cause and re-run the failed jobs from the Actions
 page; every leg skips a version that already exists on its registry,
 and the release job uploads the SBOMs to the release it finds. Do not
 re-tag: a tag that moved no longer matches the attestations and the
 published artifacts.
 
-When a published version must be withdrawn, mark it on each registry
-rather than deleting it. None of these steps removes the files from
+When a published version must be withdrawn, mark it on each affected
+registry rather than deleting it. None of these steps removes the files from
 consumers who already have them; they stop new resolution and show the
 version as withdrawn. Run them from an interactive login with 2FA.
 
 ```bash
-V=<version>                                   # SemVer spelling
+V=<shared-version>                            # SemVer spelling for shared track
+DOTNET_V=<dotnet-version>                     # SemVer spelling for .NET track
 cargo yank --version "$V" agent-control-spec  # crates.io
 # PyPI: Manage project -> Releases -> <version> -> Options -> Yank
 #       (web interface only; twine has no yank command)
@@ -185,7 +227,7 @@ for p in agent-control-spec agent-control-spec-linux-x64-gnu \
   npm deprecate "@responsibleai/$p@$V" "Withdrawn: <reason>. Use <fixed version>."
 done
 # NuGet: Manage package -> Listing -> untick "List in search results"
-#        for ResponsibleAI.AgentControlSpec <version>
+#        for ResponsibleAI.AgentControlSpec "$DOTNET_V"
 ```
 
 Then publish the fixed version under a new tag, add a CHANGELOG entry

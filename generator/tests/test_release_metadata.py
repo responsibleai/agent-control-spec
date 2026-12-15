@@ -28,6 +28,7 @@ def copied_metadata(tmp_path):
     for relative in (
         "Cargo.lock",
         "sdk/python/Cargo.lock",
+        module.DOTNET_CSPROJ,
         *module.MATURIN_PIN_FILES,
         *module.SETUPTOOLS_PIN_FILES,
     ):
@@ -174,6 +175,10 @@ def test_node_lock_version_drift_is_rejected(tmp_path, capsys, root_package):
     entry = lock["packages"][""] if root_package else lock
     entry["version"] = "0.0.1"
     path.write_text(json.dumps(lock), encoding="utf-8")
+    key = "sdk/node/package-lock.json"
+    if root_package:
+        key += " (root package)"
+    assert checker().read_versions(root=tmp_path)[key] == "0.0.1"
     assert module.main() == 1
     assert "sdk/node/package-lock.json" in capsys.readouterr().out
 
