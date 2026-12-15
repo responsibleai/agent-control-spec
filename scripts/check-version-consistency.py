@@ -6,8 +6,14 @@
 Manifest contract versions are separate. The engine's artifact tests compare
 every registered contract against the schema, specification, and changelog.
 
-Runtime packages release together. The generator shares their version metadata
-but is outside tag publication. All these version surfaces must agree:
+Shared runtime packages (Rust, Python, optional remote-policy, Node) release
+together under ``v<version>`` tags. The generator shares their version metadata
+but is outside tag publication. The .NET package (``ResponsibleAI.AgentControlSpec``)
+releases independently on ``v-dotnet-<version>`` tags so it can track newer
+``ResponsibleAI.AgentHooks`` editions (for example 0.8) without forcing lockstep
+bumps on the other SDKs.
+
+Shared surfaces that must agree:
 
   Cargo.toml                   [workspace.package] version   (SemVer)
   Cargo.lock                   workspace crates             (SemVer)
@@ -20,7 +26,11 @@ but is outside tag publication. All these version surfaces must agree:
   sdk/node/package.json        version                       (SemVer)
   sdk/node/package-lock.json   top-level and root package     (SemVer)
   sdk/node/npm/*/package.json  version                       (SemVer)
-  sdk/dotnet csproj            <Version>                     (SemVer)
+
+Independent .NET surface (validated as strict SemVer and matched to
+``v-dotnet-<version>`` on ``--track dotnet``):
+
+  sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj  <Version>  (SemVer)
 
 The Python binding is the one crate that pins its engine dependency by
 version as well as by path, so that requirement is a version surface too.
@@ -57,6 +67,7 @@ written down separately, so it cannot name a release without managed activation.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import sys
@@ -64,6 +75,12 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+DOTNET_CSPROJ = "sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj"
+SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+)
 
 LOCAL_CRATES = {
     "Cargo.lock": (
@@ -107,15 +124,29 @@ def sdk_requirement(core_version: str) -> str:
     return f"agent-control-spec>={core_version},<{ceiling}"
 
 
-def read_versions() -> dict[str, str]:
+def read_dotnet_version(root: Path | None = None) -> str:
+    """Read and validate the independent .NET package version."""
+    base = ROOT if root is None else root
+    csproj = (base / DOTNET_CSPROJ).read_text(encoding="utf-8")
+    m = re.search(r"<Version>([^<]+)</Version>", csproj)
+    assert m, f"no <Version> in {DOTNET_CSPROJ}"
+    version = m.group(1).strip()
+    assert SEMVER_RE.fullmatch(version), (
+        f"{DOTNET_CSPROJ} <Version> is not valid SemVer: {version!r}"
+    )
+    return version
+
+
+def read_versions(root: Path | None = None) -> dict[str, str]:
+    base = ROOT if root is None else root
     versions: dict[str, str] = {}
 
-    cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    cargo = (base / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.MULTILINE)
     assert m, "no workspace version in Cargo.toml"
     versions["Cargo.toml"] = m.group(1)
 
-    pycargo = (ROOT / "sdk/python/Cargo.toml").read_text(encoding="utf-8")
+    pycargo = (base / "sdk/python/Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'^version\s*=\s*"([^"]+)"', pycargo, re.MULTILINE)
     assert m, "no version in sdk/python/Cargo.toml"
     versions["sdk/python/Cargo.toml"] = m.group(1)
@@ -128,13 +159,13 @@ def read_versions() -> dict[str, str]:
     assert m, "no agent-control-spec version req in sdk/python/Cargo.toml"
     versions["sdk/python/Cargo.toml (agent-control-spec req)"] = m.group(1)
 
-    py = (ROOT / "sdk/python/pyproject.toml").read_text(encoding="utf-8")
+    py = (base / "sdk/python/pyproject.toml").read_text(encoding="utf-8")
     m = re.search(r'^version\s*=\s*"([^"]+)"', py, re.MULTILINE)
     assert m, "no version in sdk/python/pyproject.toml"
     versions["sdk/python/pyproject.toml"] = m.group(1)
 
     remote = tomllib.loads(
-        (ROOT / "sdk/remote-policy/python/pyproject.toml").read_text(encoding="utf-8")
+        (base / "sdk/remote-policy/python/pyproject.toml").read_text(encoding="utf-8")
     )["project"]
     versions["sdk/remote-policy/python/pyproject.toml"] = remote["version"]
     floor = sdk_requirement(versions["sdk/python/pyproject.toml"])
@@ -144,7 +175,7 @@ def read_versions() -> dict[str, str]:
     )
 
     generator = tomllib.loads(
-        (ROOT / "generator/pyproject.toml").read_text(encoding="utf-8")
+        (base / "generator/pyproject.toml").read_text(encoding="utf-8")
     )["project"]
     versions["generator/pyproject.toml"] = generator["version"]
     # alpha.4 is the first SDK release containing the public authoring helper.
@@ -152,27 +183,85 @@ def read_versions() -> dict[str, str]:
         "generator SDK floor must name the first authoring-enabled SDK (0.4.0a4)"
     )
 
-    pkg = json.loads((ROOT / "sdk/node/package.json").read_text(encoding="utf-8"))
+    pkg = json.loads((base / "sdk/node/package.json").read_text(encoding="utf-8"))
     versions["sdk/node/package.json"] = pkg["version"]
-    lock = json.loads((ROOT / "sdk/node/package-lock.json").read_text(encoding="utf-8"))
+    lock = json.loads((base / "sdk/node/package-lock.json").read_text(encoding="utf-8"))
     versions["sdk/node/package-lock.json"] = lock["version"]
     versions["sdk/node/package-lock.json (root package)"] = lock["packages"][""][
         "version"
     ]
 
-    for plat in sorted((ROOT / "sdk/node/npm").iterdir()):
+    for plat in sorted((base / "sdk/node/npm").iterdir()):
         p = plat / "package.json"
-        versions[str(p.relative_to(ROOT))] = json.loads(p.read_text(encoding="utf-8"))[
+        versions[str(p.relative_to(base))] = json.loads(p.read_text(encoding="utf-8"))[
             "version"
         ]
 
-    csproj = (
-        ROOT / "sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj"
-    ).read_text(encoding="utf-8")
-    m = re.search(r"<Version>([^<]+)</Version>", csproj)
-    assert m, "no <Version> in AgentControlSpec.csproj"
-    versions["sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj"] = m.group(1)
     return versions
+
+
+def check_release_target(
+    *,
+    track: str,
+    shared_version: str,
+    dotnet_version: str,
+    release_tag: str | None = None,
+    expected_version: str | None = None,
+) -> str | None:
+    """Validate optional track/tag/expected-version assertions."""
+    if release_tag is not None:
+        if track == "dotnet":
+            if not release_tag.startswith("v-dotnet-"):
+                return f"dotnet release tag must start with 'v-dotnet-': {release_tag}"
+            tag_version = release_tag.removeprefix("v-dotnet-")
+            if tag_version != dotnet_version:
+                return (
+                    f"tag {release_tag} names .NET version {tag_version} "
+                    f"but {DOTNET_CSPROJ} says {dotnet_version}"
+                )
+        elif track == "shared":
+            if release_tag.startswith("v-dotnet-") or not release_tag.startswith("v"):
+                return f"shared release tag must be 'v<version>': {release_tag}"
+            tag_version = release_tag.removeprefix("v")
+            if tag_version != shared_version:
+                return (
+                    f"tag {release_tag} names version {tag_version} "
+                    f"but the shared package manifests say {shared_version}"
+                )
+        else:
+            return "--release-tag requires --track shared or --track dotnet"
+
+    if expected_version is not None:
+        if track == "all":
+            return "--expected-version requires --track shared or --track dotnet"
+        target = dotnet_version if track == "dotnet" else shared_version
+        if expected_version != target:
+            return (
+                f"expected version {expected_version} for track '{track}' "
+                f"but manifests say {target}"
+            )
+    return None
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--track",
+        choices=("all", "shared", "dotnet"),
+        default="all",
+        help="Release track to validate (default: all).",
+    )
+    parser.add_argument(
+        "--release-tag",
+        default=None,
+        help="Optional Git tag name to verify against the selected track.",
+    )
+    parser.add_argument(
+        "--expected-version",
+        default=None,
+        help="Optional expected version for the selected track.",
+    )
+    return parser.parse_args(argv)
 
 
 def read_pins(name: str, pyproject: str, files: tuple[str, ...]) -> dict[str, str]:
@@ -214,9 +303,11 @@ def stale_dev_lock_pins() -> list[str]:
     return stale
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args([] if argv is None else argv)
     try:
         versions = read_versions()
+        dotnet_version = read_dotnet_version()
         backends = {
             "maturin": read_pins(
                 "maturin", "sdk/python/pyproject.toml", MATURIN_PIN_FILES
@@ -236,6 +327,9 @@ def main() -> int:
         print(
             f"::error::missing version surface: {Path(exc.filename).relative_to(ROOT).as_posix()}"
         )
+        return 1
+    except AssertionError as exc:
+        print(f"::error::{exc}")
         return 1
     if stale:
         print("::error::requirements-dev.in pins missing from requirements-dev.lock:")
@@ -271,16 +365,28 @@ def main() -> int:
             print(f"  {path}: {version}")
         return 1
     normalized = {path: normalize(v) for path, v in versions.items()}
-    if len(set(normalized.values())) == 1:
-        print(f"package version surfaces agree: {next(iter(normalized.values()))}")
-        for name, pins in backends.items():
-            print(f"{name} pins agree: {next(iter(pins.values()))}")
-        return 0
-    print("::error::version surfaces disagree:")
-    for path, raw in versions.items():
-        print(f"  {path}: {raw} (normalized {normalized[path]})")
-    return 1
+    if len(set(normalized.values())) != 1:
+        print("::error::version surfaces disagree:")
+        for path, raw in versions.items():
+            print(f"  {path}: {raw} (normalized {normalized[path]})")
+        return 1
+    shared_version = next(iter(normalized.values()))
+    target_err = check_release_target(
+        track=args.track,
+        shared_version=shared_version,
+        dotnet_version=dotnet_version,
+        release_tag=args.release_tag,
+        expected_version=args.expected_version or None,
+    )
+    if target_err is not None:
+        print(f"::error::{target_err}")
+        return 1
+    print(f"package version surfaces agree: {shared_version}")
+    print(f"dotnet package version: {dotnet_version}")
+    for name, pins in backends.items():
+        print(f"{name} pins agree: {next(iter(pins.values()))}")
+    return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
