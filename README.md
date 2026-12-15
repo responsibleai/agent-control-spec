@@ -61,7 +61,7 @@ report a vulnerability.
 
 ## Status
 
-Rust builds require Rust 1.89 or newer. See
+Rust builds require Rust 1.95 or newer. See
 [manifest parsing](docs/manifest-parsing.md) for YAML typing rules, host-controlled
 parsing budgets and parser dependency details.
 

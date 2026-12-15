@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Update Regorus to 0.15.0 and align the Python authoring parser and generator
+  with that version. This fixes evaluation of comprehensions in guarded rule outputs.
+  The minimum supported Rust version for source builds is now 1.95 because
+  Regorus's dependencies no longer build on Rust 1.89.
+
 - **Breaking (.NET):** upgrade `ResponsibleAI.AgentHooks` to pure-managed
   `[0.8.0-beta.1, 0.9.0-0)` (spec `0.8`). Replaces the 0.1 `AgentHooks`
   `IInterceptor`/`Verdict`/`AgentContext` API with `ResponsibleAI.AgentHooks`

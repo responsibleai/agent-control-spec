@@ -161,7 +161,7 @@ structural tokens to 1,024, and depth-weighted byte work to 262,144 units.
 This rejects inputs that would trigger excessive parser backtracking before
 Regorus starts; it is not a timeout that leaves a native thread running.
 Regorus's own parser limits also apply. Its AST
-layout is pinned to Regorus 0.12.0 and is not an ACS interchange format.
+layout is pinned to Regorus 0.15.0 and is not an ACS interchange format.
 The generator rejects unsupported AST variants rather than skipping checks.
 
 ACS then validates the manifest and compiles the Rego bundle. The generator

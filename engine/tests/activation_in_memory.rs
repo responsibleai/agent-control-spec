@@ -117,6 +117,37 @@ fn a_bundle_held_only_in_memory_decides() {
 }
 
 #[test]
+fn guarded_rule_outputs_preserve_decisions_and_computed_labels() {
+    let source = r#"package gate
+import rego.v1
+
+verdict := {"decision": "allow", "result_labels": [item | some item in items]} if {
+    items := ["matched"]
+}
+"#;
+    let deny_source = r#"package gate
+import rego.v1
+
+verdict := {"decision": "allow"} if { false }
+else := {"decision": "deny", "reason": "blocked", "result_labels": [item | some item in ["matched"]]}
+"#;
+    for (source, decision, reason) in [
+        (source, Decision::Allow, None),
+        (deny_source, Decision::Deny, Some("blocked")),
+    ] {
+        let bundle = InMemoryRegoBundle::new(
+            BTreeMap::from([("gate.rego".to_string(), source.to_string())]),
+            Vec::new(),
+        )
+        .expect("bundle");
+        let result = activate(bundle).evaluate(InterceptionPoint::Input, snapshot());
+        assert_eq!(result.verdict.decision, decision, "{:?}", result.verdict);
+        assert_eq!(result.verdict.reason.as_deref(), reason);
+        assert_eq!(result.verdict.result_labels, ["matched"]);
+    }
+}
+
+#[test]
 fn unknown_policy_output_members_fail_closed_before_typed_projection() {
     let mut outputs = vec![
         json!({"decision": "allow", "warnings": [{"reason": "warning", "unknown": true}]}),

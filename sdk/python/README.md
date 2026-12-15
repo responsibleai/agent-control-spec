@@ -434,7 +434,7 @@ This checkout adds an in-process Rego parser for Python authoring tools:
 from agent_control_spec.authoring import REGORUS_AST_VERSION, parse_rego_ast
 
 policies = parse_rego_ast("package example\nallow if { input.approved == true }\n")
-assert REGORUS_AST_VERSION == "0.12.0"
+assert REGORUS_AST_VERSION == "0.15.0"
 module = policies[0]["ast"]
 ```
 
