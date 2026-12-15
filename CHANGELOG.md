@@ -2,10 +2,12 @@
 
 ## Unreleased
 
-## .NET SDK 0.5.0-beta.1
+## .NET SDK 0.5.0-beta.2
 
+- NuGet rejected `0.5.0-beta.1` before publication. This release corrects the
+  dependency range without changing the runtime.
 - **Breaking (.NET):** upgrade `ResponsibleAI.AgentHooks` to pure-managed
-  `[0.8.0-beta.1, 0.9.0-0)` (spec `0.8`). Replaces the 0.1 `AgentHooks`
+  `[0.8.0-beta.1, 0.9.0-0.0)` (spec `0.8`). Replaces the 0.1 `AgentHooks`
   `IInterceptor`/`Verdict`/`AgentContext` API with `ResponsibleAI.AgentHooks`
   typed `IInterceptor` per-point hooks, `IHookInterceptor`, and `HookVerdict`.
   ACS `$target` transforms translate fail-closed into Agent Hooks 0.8
