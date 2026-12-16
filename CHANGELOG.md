@@ -2,19 +2,19 @@
 
 ## Unreleased
 
-- **Breaking (Rust):** ACS now depends on the published `agent-hooks-sdk`
-  `=0.8.0-beta.1`. Rust hosts must use the same SDK and pass
-  `SpecVersion::V0_1` to `InterceptionEmitter::new` and `AgentContextBuilder::new`.
-  The native engine still uses the 0.1 verdict contract, including through
-  the C ABI, Python, and Node bindings. The .NET adapter still returns 0.8
-  hook responses.
+- **Rust host API (breaking):** ACS now pins `agent-hooks-sdk` to
+  `0.8.0-beta.1`. Rust hosts that construct an Agent Hooks emitter or context
+  builder must use that SDK version and pass `SpecVersion::V0_1` to
+  `InterceptionEmitter::new` and `AgentContextBuilder::new`.
+- **Legacy hook wire format (unchanged):** Rust, Python, Node, and the original
+  C ABI entry points still use Agent Hooks 0.1 verdicts.
 
 ## .NET SDK 0.5.0-beta.3
 
 - The bundled native library uses the published Agent Hooks Rust SDK
   `0.8.0-beta.1` to emit and validate 0.8 hook responses for .NET, including
-  whole-target transforms. The public C# API and its managed dependency
-  range are unchanged.
+  whole-target transforms. The public C# API and the `ResponsibleAI.AgentHooks`
+  dependency range `[0.8.0-beta.1, 0.9.0-0.0)` are unchanged.
 
 ## .NET SDK 0.5.0-beta.2
 
