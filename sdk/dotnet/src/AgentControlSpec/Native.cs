@@ -37,7 +37,7 @@ internal static partial class Native
     private static partial IntPtr acs_intercept(IntPtr handle, string contextJson, out IntPtr errOut);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial IntPtr acs_intercept_with_target(IntPtr handle, string contextJson, out IntPtr errOut);
+    private static partial IntPtr acs_intercept_v08(IntPtr handle, string contextJson, out IntPtr errOut);
 
     [LibraryImport(Lib)]
     private static partial IntPtr acs_interceptor_name(IntPtr handle, out IntPtr errOut);
@@ -63,7 +63,7 @@ internal static partial class Native
         IntPtr handle, string point, string contextJson, out IntPtr errOut);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial IntPtr acs_policy_evaluate_with_target(
+    private static partial IntPtr acs_policy_evaluate_v08(
         IntPtr handle, string point, string contextJson, out IntPtr errOut);
 
     [LibraryImport(Lib)]
@@ -166,7 +166,7 @@ internal static partial class Native
         try
         {
             handle.DangerousAddRef(ref added);
-            var verdict = acs_intercept_with_target(handle.DangerousGetHandle(), contextJson, out var err);
+            var verdict = acs_intercept_v08(handle.DangerousGetHandle(), contextJson, out var err);
             ThrowIfError(err);
             return TakeString(verdict);
         }
@@ -339,7 +339,7 @@ internal static partial class Native
         try
         {
             handle.DangerousAddRef(ref added);
-            var verdict = acs_policy_evaluate_with_target(
+            var verdict = acs_policy_evaluate_v08(
                 handle.DangerousGetHandle(), point, contextJson, out var err);
             ThrowIfError(err);
             return TakeString(verdict);

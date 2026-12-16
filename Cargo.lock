@@ -36,6 +36,7 @@ name = "agent-control-spec-ffi"
 version = "0.4.0-beta.2"
 dependencies = [
  "agent-control-spec",
+ "agent-hooks-sdk",
  "serde_json",
 ]
 

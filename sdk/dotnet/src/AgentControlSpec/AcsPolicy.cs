@@ -226,7 +226,7 @@ public sealed class ActivatedPolicy : IDisposable
         var wireName = InterceptionPointMetadata.Get(point).WireName;
         var engineJson = AcsVerdictAdapter.PrepareEngineContextJson(contextJson, _agentId);
         var wire = Native.PolicyEvaluate(_handle, wireName, engineJson);
-        return AcsVerdictAdapter.ToHookVerdict(point, contextJson, wire);
+        return AcsVerdictAdapter.ToHookVerdict(point, wire);
     }
 
     /// <summary>
@@ -247,7 +247,7 @@ public sealed class ActivatedPolicy : IDisposable
         }
         var engineJson = AcsVerdictAdapter.PrepareEngineContext(wireRequest, point, _agentId);
         var wire = Native.PolicyEvaluate(_handle, InterceptionPointMetadata.Get(point).WireName, engineJson);
-        return AcsVerdictAdapter.ToHookVerdict(point, engineJson, wire);
+        return AcsVerdictAdapter.ToHookVerdict(point, wire);
     }
 
     private static IReadOnlyList<InterceptionPoint> ReadInterventionPoints(

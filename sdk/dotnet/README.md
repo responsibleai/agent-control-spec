@@ -51,8 +51,11 @@ with no annotators makes no network call.
   `$target` replaces only `output.content`. The selector must be at or below
   the spec 0.8 point target
   member (`input`, `messages`, `response`, `tool_call.args`, `tool_result.value`,
-  `output`). The adapter returns the entire updated member. Use the matching
-  native library with `acs_intercept_with_target` and `acs_policy_evaluate_with_target`.
+  `output`). Rust constructs and validates the whole-target Agent Hooks 0.8
+  response. The managed SDK reads that response without translating a 0.1
+  verdict. Use the matching native library with `acs_intercept_v08` and
+  `acs_policy_evaluate_v08`; the existing 0.1 entry points remain available
+  for legacy callers.
   Invalid transform shapes, missing or incompatible selectors, forbidden
   transform points, reserved `host_error:` / `host_warning:` prefixes, I-JSON
   domain violations, and oversized evidence all fail closed with

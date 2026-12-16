@@ -9,6 +9,13 @@
   the C ABI, Python, and Node bindings. The .NET adapter still returns 0.8
   hook responses.
 
+## .NET SDK 0.5.0-beta.3
+
+- The bundled native library uses the published Agent Hooks Rust SDK
+  `0.8.0-beta.1` to emit and validate 0.8 hook responses for .NET, including
+  whole-target transforms. The public C# API and its managed dependency
+  range are unchanged.
+
 ## .NET SDK 0.5.0-beta.2
 
 - NuGet rejected `0.5.0-beta.1` before publication. This release corrects the
