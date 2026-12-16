@@ -7,9 +7,9 @@ Kit corpus, vendored verbatim from agent-hooks `0.1.0-beta.2`
 against this repository's reference host and is the source of the
 conformance report in `conformance/agent-hooks/REPORT.md`.
 
-This release matches the `agent-hooks-sdk` version the engine
-resolves (`engine/Cargo.toml`, `Cargo.lock`), so the runner and the
-corpus come from the same release.
+The corpus tracks the Agent Hooks 0.1 wire contract, not the version of the
+[Agent Hooks Rust SDK used by the engine](../../engine/Cargo.toml). The
+conformance report records the SDK version used to run these vectors.
 
 Source of the current copy:
 
@@ -24,11 +24,10 @@ The digest is computed from inside `vectors/` with:
 LC_ALL=C sha256sum AH-CTK-*.json | LC_ALL=C sort | sha256sum
 ```
 
-Refresh procedure: copy `conformance/vectors/AH-CTK-*.json` from the
-agent-hooks release being claimed against, update the version, tag,
-commit, file count and digest above, bump the `agent-hooks-sdk`
-requirement in `engine/Cargo.toml` to the same release, and re-run
-the conformance suite:
+When refreshing the corpus, copy `conformance/vectors/AH-CTK-*.json` from
+the agent-hooks release for the wire contract being tested. Update the version,
+tag, commit, file count and digest above. Re-run the conformance suite after
+changing either the vectors or the SDK dependency:
 
 ```sh
 cargo test -p agent-control-spec --test agent_hooks_conformance

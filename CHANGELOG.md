@@ -2,9 +2,12 @@
 
 ## Unreleased
 
-- Preview the Agent Hooks Rust SDK `0.8.0-beta.1` release candidate. ACS still
-  uses the SDK's legacy 0.1 verdict contract internally; the .NET adapter
-  continues to return 0.8 hook responses.
+- **Breaking (Rust):** ACS now depends on the published `agent-hooks-sdk`
+  `=0.8.0-beta.1`. Rust hosts must use the same SDK and pass
+  `SpecVersion::V0_1` to `InterceptionEmitter::new` and `AgentContextBuilder::new`.
+  The native engine still uses the 0.1 verdict contract, including through
+  the C ABI, Python, and Node bindings. The .NET adapter still returns 0.8
+  hook responses.
 
 ## .NET SDK 0.5.0-beta.2
 

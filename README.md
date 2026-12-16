@@ -65,20 +65,27 @@ Rust builds require Rust 1.89 or newer. See
 [manifest parsing](docs/manifest-parsing.md) for YAML typing rules, host-controlled
 parsing budgets and parser dependency details.
 
-Rust: add `agent-control-spec = "0.4.0-beta.1"` to `Cargo.toml`. Cargo
-does not match a pre-release from a bare version requirement, so name
-the exact string while the crate is pre-release. The bundled annotator
-dispatchers sit behind the `default-dispatchers` feature; the
-zero-config constructor below needs it. A tokio host that wants the
+Rust: if your host crate and this checkout are in sibling directories, add
+the ACS engine to the host crate with:
+
+```sh
+cargo add agent-control-spec --path ../agent-control-spec/engine --features default-dispatchers
+```
+
+If you use the published ACS `0.4.0-beta.2` instead, follow
+[that release's README](https://github.com/responsibleai/agent-control-spec/blob/v0.4.0-beta.2/README.md)
+for the Agent Hooks `0.1.0-beta.2` API. For the zero-config constructor below,
+enable `default-dispatchers`. If you disable the default features on ACS,
+also enable `rego` or `opa`. A tokio host that wants the
 emitter's timeout to bound ACS adds the `tokio` feature
 (`features = ["default-dispatchers", "tokio"]`): the interceptor then
 evaluates on a blocking worker so the timeout can fire, and the feature
-turns on the emitter's own `tokio-timeout`.
+turns on the emitter's own `tokio-timeout`. Use the same Agent Hooks Rust SDK
+version that [the engine](engine/Cargo.toml) uses:
 
 ```toml
 [dependencies]
-agent-control-spec = { version = "0.4.0-beta.1", features = ["default-dispatchers"] }
-agent-hooks-sdk = "0.1.0-beta.2"
+agent-hooks-sdk = "=0.8.0-beta.1"
 serde_json = "1"
 ```
 
@@ -86,7 +93,7 @@ From a manifest to a registered interceptor:
 
 ```rust
 use agent_control_spec::ActivatedPolicy;
-use agent_hooks::{AgentContextBuilder, EnforcementMode, InterceptionEmitter};
+use agent_hooks::{AgentContextBuilder, EnforcementMode, InterceptionEmitter, SpecVersion};
 use serde_json::json;
 
 async fn guard() -> Result<(), Box<dyn std::error::Error>> {
@@ -96,12 +103,13 @@ async fn guard() -> Result<(), Box<dyn std::error::Error>> {
 
     // Register the policy with an agent-hooks emitter. The emitter
     // applies verdicts; ACS only computes them.
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.register(Box::new(policy.interceptor()));
 
     // Emit one pre_tool_call context. A deny returns Err; an allow or
     // transform returns the target the tool call must use.
-    let mut builder = AgentContextBuilder::new("demo-agent", "my-framework", "session-1");
+    let mut builder =
+        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "my-framework", "session-1");
     let mut ctx = builder.pre_tool_call("call-1", "wire_transfer", json!({"amount": 100}));
     match emitter.emit(&mut ctx).await {
         Ok(outcome) => println!("proceed with {}", outcome.target),
@@ -111,18 +119,16 @@ async fn guard() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`activate_from_path` installs the bundled dispatchers: Rego in process,
+With the default policy backends, `activate_from_path` installs the bundled
+dispatchers: Rego in process,
 Cedar through the built-in evaluator, and the bundled annotators, which
 make HTTPS calls during evaluation when the manifest declares
 annotators. A host that wants its own dispatchers uses
 `ActivatedPolicy::activate_with` or `Runtime::new`, and
 `AcsInterceptor::new(runtime)` wraps a runtime directly.
 
-The example above targets the published ACS crate. For a build from this
-preview checkout, use the same Agent Hooks Rust Git dependency as
-[the engine](engine/Cargo.toml) and pass `agent_hooks::SpecVersion::V0_1` as
-the first argument to both constructors. The candidate does not change the
-Rust interceptor's wire contract.
+The SDK package version is 0.8, but the ACS Rust interceptor still uses the
+Agent Hooks 0.1 wire contract. Pass `SpecVersion::V0_1` to both constructors.
 
 Python: [SDK quickstart](sdk/python/README.md) and
 [composing ACS controls through Agent Hooks](docs/ACS-AND-AGENT-HOOKS.md).
@@ -134,6 +140,3 @@ release, pre-releases included; the channel tags `alpha`, `beta` and
 
 .NET: `dotnet add package ResponsibleAI.AgentControlSpec --prerelease`,
 see the [.NET wrapper](sdk/dotnet/README.md).
-
-Current version: `0.4.0-beta.1`, the first beta of the re-based runtime.
-It depends on agent-hooks `0.1.0-beta.2`.
