@@ -16,6 +16,12 @@ environment:
   Rust, Python, or Node. This lets the .NET SDK adopt newer
   `ResponsibleAI.AgentHooks` releases (such as `0.8.0-beta.1`) independently.
 
+Before publishing on either track, replace the temporary Agent Hooks Rust
+candidate Git pin with the published `agent-hooks-sdk` crate. Refresh both
+`Cargo.lock` and `sdk/python/Cargo.lock`, then remove the Git-source exception
+in `deny.toml`. The Git pin is for verification only; `cargo package` resolves
+a published dependency from crates.io rather than the pinned revision.
+
 ## Independent .NET release (`v-dotnet-<version>`)
 
 1. Bump `<Version>` in `sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj`

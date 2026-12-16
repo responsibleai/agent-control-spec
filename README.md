@@ -118,6 +118,12 @@ annotators. A host that wants its own dispatchers uses
 `ActivatedPolicy::activate_with` or `Runtime::new`, and
 `AcsInterceptor::new(runtime)` wraps a runtime directly.
 
+The example above targets the published ACS crate. For a build from this
+preview checkout, use the same Agent Hooks Rust Git dependency as
+[the engine](engine/Cargo.toml) and pass `agent_hooks::SpecVersion::V0_1` as
+the first argument to both constructors. The candidate does not change the
+Rust interceptor's wire contract.
+
 Python: [SDK quickstart](sdk/python/README.md) and
 [composing ACS controls through Agent Hooks](docs/ACS-AND-AGENT-HOOKS.md).
 

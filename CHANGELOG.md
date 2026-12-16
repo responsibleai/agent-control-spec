@@ -2,10 +2,14 @@
 
 ## Unreleased
 
+- Preview the Agent Hooks Rust SDK `0.8.0-beta.1` release candidate. ACS still
+  uses the SDK's legacy 0.1 verdict contract internally; the .NET adapter
+  continues to return 0.8 hook responses.
+
 ## .NET SDK 0.5.0-beta.2
 
 - NuGet rejected `0.5.0-beta.1` before publication. This release corrects the
-  dependency range without changing the runtime.
+  dependency range without changing the managed hook contract.
 - **Breaking (.NET):** upgrade `ResponsibleAI.AgentHooks` to pure-managed
   `[0.8.0-beta.1, 0.9.0-0.0)` (spec `0.8`). Replaces the 0.1 `AgentHooks`
   `IInterceptor`/`Verdict`/`AgentContext` API with `ResponsibleAI.AgentHooks`
