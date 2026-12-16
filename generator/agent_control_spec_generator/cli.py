@@ -21,8 +21,12 @@ from .vocabulary import MAX_REPAIR_ATTEMPTS
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _parser()
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["scan"]:
+        from .scan.cli import main as scan_main
+
+        return scan_main(arguments[1:])
+    parser = _parser()
     if any(arg == "--api-key" or arg.startswith("--api-key=") for arg in arguments):
         parser.error(
             "--api-key was removed; use --api-key-file or ACS_GENERATOR_API_KEY"
