@@ -1106,7 +1106,13 @@ def _verify_hosted_envelope(
         and isinstance(item.get("kind"), str)
         and item.get("kind") in primary_kinds
     ]
-    if len(raw_primary_layers) != 1:
+    if not raw_primary_layers:
+        tuple(_parse_layer(item) for item in raw_layers)
+        raise HostedEvaluationError(
+            "Hosted receipt did not evaluate the pinned primary policy layer "
+            "for this interception point"
+        )
+    if len(raw_primary_layers) > 1:
         raise PolicyRevisionMismatchError(
             "Hosted receipt must contain exactly one primary policy layer",
             policy_id=policy.policy_id,

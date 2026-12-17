@@ -391,9 +391,12 @@ that the top-level verdict matches the most-restrictive aggregate across all
 layers (`deny` > `transform` > `allow`), and preserves every evaluated layer in
 `result.receipt.evaluated_policy_layers`. Non-primary layers are not pinned by
 `PinnedPolicyRef`; callers that require specific non-primary layers must inspect
-`result.receipt.evaluated_policy_layers`. Hosted mode rejects `transform`
-verdicts when multiple distinct policy identities are evaluated or at
-`agent_startup`/`agent_shutdown`.
+`result.receipt.evaluated_policy_layers`. Hooks governed only by non-primary
+layers (where the hosted receipt omits the pinned primary layer from
+`evaluatedPolicyLayers`) are unsupported and fail closed with
+`HostedEvaluationError` rather than `PolicyRevisionMismatchError`. Hosted mode
+rejects `transform` verdicts when multiple distinct policy identities are
+evaluated or at `agent_startup`/`agent_shutdown`.
 
 Local mode requires both a cached snapshot and an independent, trusted
 `stored_revisions` mapping from its strong document ETag to a

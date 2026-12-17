@@ -8,7 +8,7 @@ import hashlib
 import json
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import agent_control_spec_remote_policy as public_pkg
 import httpx
@@ -457,20 +457,11 @@ def _mutate_empty_layers(_snap: PolicySnapshot, body: dict[str, Any]) -> None:
     _set_layers(body, [])
 
 
-def _mutate_missing_primary_layer(_snap: PolicySnapshot, body: dict[str, Any]) -> None:
-    _set_layers(
-        body,
-        [
-            {
-                "kind": "requiredPolicy",
-                "policyResourceId": f"{ACCOUNT_ID}/raiPolicies/admin-policy",
-                "policyRevision": "admin-etag-1",
-                "policySemanticDigest": SEMANTIC_DIGEST,
-                "activatedArtifactDigest": ARTIFACT_DIGEST,
-                "decision": "allow",
-            }
-        ],
-    )
+def _mutate_duplicate_primary_layers(
+    _snap: PolicySnapshot, body: dict[str, Any]
+) -> None:
+    layer = dict(body["extensions"]["aacs"]["receipt"]["evaluatedPolicyLayers"][0])
+    _set_layers(body, [layer, dict(layer)])
 
 
 def _mutate_suffix_collision(_snap: PolicySnapshot, body: dict[str, Any]) -> None:
@@ -527,7 +518,7 @@ def _tamper_missing_receipt(body: dict[str, Any]) -> None:
         (_mutate_missing_revision, None),
         (_mutate_empty_revision, None),
         (_mutate_empty_layers, None),
-        (_mutate_missing_primary_layer, None),
+        (_mutate_duplicate_primary_layers, None),
         (_mutate_suffix_collision, None),
         (_mutate_semantic_digest, None),
     ],
@@ -537,7 +528,7 @@ def _tamper_missing_receipt(body: dict[str, Any]) -> None:
         "missing-revision",
         "empty-revision",
         "empty-layers",
-        "missing-primary-layer",
+        "duplicate-primary-layers",
         "policy-name-suffix-collision",
         "semantic-digest-mismatch",
     ],
@@ -605,8 +596,9 @@ def test_hosted_revision_mismatch_and_missing_revision_fail_closed(
     "error_code",
     ["SelectedPolicyRevisionMismatch", "SelectedPolicyRevisionUnavailable"],
 )
+@pytest.mark.parametrize("foundry_project", [False, True], ids=["named", "project"])
 def test_hosted_409_revision_conflict_raises_mismatch_without_fallback(
-    error_code: str,
+    error_code: str, foundry_project: bool
 ) -> None:
     async def scenario() -> None:
         clock = FakeClock()
@@ -620,7 +612,16 @@ def test_hosted_409_revision_conflict_raises_mismatch_without_fallback(
         ) as store:
             spy_store = SpyLocalStore(store)
             snapshot = store.get_policy("agent0")
-            pin = _pin(snapshot)
+            pin = (
+                replace(
+                    _pin(snapshot),
+                    policy_id=POLICY_RESOURCE_ID,
+                    expected_semantic_digest=SEMANTIC_DIGEST,
+                    target_resource_id=PROJECT_ID,
+                )
+                if foundry_project
+                else _pin(snapshot)
+            )
 
             def handler(_request: httpx.Request) -> httpx.Response:
                 return httpx.Response(
@@ -1270,6 +1271,126 @@ def test_hosted_bounds_identity_stream(stall: bool) -> None:
                     context=_refund_context(25),
                     timeout_seconds=0.1 if stall else 1,
                 )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("profile", "kind", "resource_id", "revision", "expected_match"),
+    [
+        (
+            "namedPolicy",
+            "subscription",
+            "/subscriptions/00000000-0000-0000-0000-000000000000"
+            "/providers/Microsoft.CognitiveServices/raiPolicy",
+            "sub-etag-1",
+            "did not evaluate the pinned primary",
+        ),
+        (
+            "namedPolicy",
+            "requiredPolicy",
+            f"{ACCOUNT_ID}/raiPolicies/admin-policy",
+            "admin-etag-1",
+            "did not evaluate the pinned primary",
+        ),
+        (
+            "foundryProject",
+            "project",
+            f"{ACCOUNT_ID}/raiPolicies/admin-policy",
+            "admin-etag-1",
+            "did not evaluate the pinned primary",
+        ),
+        (
+            "foundryProject",
+            "requiredPolicy",
+            f"{ACCOUNT_ID}/raiPolicies/admin-policy",
+            "admin-etag-1",
+            "did not evaluate the pinned primary",
+        ),
+        (
+            "namedPolicy",
+            "requiredPolicy",
+            f"{ACCOUNT_ID}/raiPolicies/admin-policy",
+            "",
+            "policyRevision",
+        ),
+    ],
+    ids=[
+        "named-subscription-only",
+        "named-required-only",
+        "project-bound-only",
+        "project-required-only",
+        "malformed-non-primary-layer",
+    ],
+)
+def test_hosted_non_primary_only_receipt_raises_hosted_error_not_revision_drift(
+    profile: Literal["namedPolicy", "foundryProject"],
+    kind: str,
+    resource_id: str,
+    revision: str,
+    expected_match: str,
+) -> None:
+    async def scenario() -> None:
+        config = _make_store_config()
+        async with RemotePolicyClient.open(
+            config,
+            source_factory=lambda _cfg, _creds: _make_source(config),
+            poller_factory=lambda cfg, src: PolicyPoller(cfg, src, clock=FakeClock()),
+        ) as store:
+            spy_store = SpyLocalStore(store)
+            pin = _pin(store.get_policy("agent0"))
+            if profile == "foundryProject":
+                pin = replace(
+                    pin,
+                    policy_id=POLICY_RESOURCE_ID,
+                    expected_semantic_digest=SEMANTIC_DIGEST,
+                    target_resource_id=PROJECT_ID,
+                )
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                payload = _build_hosted_envelope(
+                    context=json.loads(request.content.decode("utf-8")),
+                    selectors={
+                        k: v
+                        for k, v in request.url.params.items()
+                        if k != "api-version"
+                    },
+                    verdict_wire={"decision": "deny", "reason": "non_primary_deny"},
+                    policy_revision=pin.expected_revision,
+                    profile=profile,
+                )
+                _set_layers(
+                    payload,
+                    [
+                        {
+                            "kind": kind,
+                            "policyResourceId": resource_id,
+                            "policyRevision": revision,
+                            "policySemanticDigest": SEMANTIC_DIGEST,
+                            "activatedArtifactDigest": ARTIFACT_DIGEST,
+                            "decision": "deny",
+                        }
+                    ],
+                )
+                return httpx.Response(200, json=payload)
+
+            hosted = HostedUnifiedModerateConfig(
+                ENDPOINT, StaticBearerProvider(), transport=httpx.MockTransport(handler)
+            )
+            async with HybridPolicyEvaluator(
+                local_store=spy_store, hosted=hosted
+            ) as evaluator:
+                with pytest.raises(
+                    HostedEvaluationError, match=expected_match
+                ) as exc_info:
+                    await evaluator.evaluate(
+                        mode=EvaluationMode.HOSTED,
+                        policy=pin,
+                        point="pre_tool_call",
+                        context=_refund_context(25),
+                    )
+                assert not isinstance(exc_info.value, PolicyRevisionMismatchError)
+                assert spy_store.get_policy_calls == 0
 
     asyncio.run(scenario())
 
