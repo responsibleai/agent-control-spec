@@ -30,7 +30,6 @@ ROOT = Path(__file__).resolve().parents[3]
 NOT_A_CAPABILITY = {
     # Types that cross the boundary as JSON rather than as objects. A
     # binding never constructs one, so there is nothing to bind.
-    "AgentContext": "crosses as JSON",
     "Verdict": "crosses as JSON",
     "Decision": "crosses as JSON",
     "Warning": "crosses as JSON",
@@ -81,8 +80,6 @@ NOT_A_CAPABILITY = {
     "ClassifierAnnotator": "selected by manifest annotator type",
     "EndpointAnnotator": "selected by manifest annotator type",
     "LlmAnnotator": "selected by manifest annotator type",
-    "Interceptor": "the trait AcsInterceptor implements",
-    "AcsInterceptor": "bound as the interceptor entry point itself",
     "Runtime": "bound as the interceptor entry point itself",
     # Internals of building a policy input. A host supplies the context;
     # the engine builds the input from it.

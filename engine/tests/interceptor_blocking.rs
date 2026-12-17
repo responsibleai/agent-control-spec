@@ -1,11 +1,11 @@
 // Copyright (c) Microsoft. All rights reserved.
 
-//! The agent-hooks emitter bounds an interceptor with `tokio::time::timeout`,
-//! which can only fire when the interceptor's future yields. With the
-//! `tokio` feature the ACS interceptor evaluates on `spawn_blocking`, so a
-//! dispatcher that blocks past the deadline costs a worker thread, not the
-//! emission: the emitter records `host_error:interceptor_timeout` on time
-//! and the system fails closed.
+//! The Agent Hooks 0.8 emitter bounds a hook with a timer that can only
+//! fire when the hook's future yields. With the `tokio` feature the ACS
+//! binding behind `ActivatedPolicy::register_hooks` evaluates on
+//! `spawn_blocking`, so a dispatcher that blocks past the deadline costs a
+//! worker thread, not the emission: the emitter records
+//! `host_error:interceptor_timeout` on time and the system fails closed.
 //!
 //! Without the feature this file compiles to nothing, like the streaming
 //! suites. CI runs with `--all-features`.
@@ -13,15 +13,11 @@
 #![cfg(feature = "tokio")]
 
 use agent_control_spec::{
-    AcsInterceptor, ActivatedPolicy, AnnotatorDispatcher, AnnotatorInvocation, JsonValue, Manifest,
+    ActivatedPolicy, AnnotatorDispatcher, AnnotatorInvocation, JsonValue, Manifest,
     PolicyDispatcher, PreparedPolicyInvocation, Runtime, RuntimeError, TelemetryEvent,
     TelemetryEventType, TelemetrySink,
 };
-use agent_hooks::{
-    v08::{HookEmitter, HookEmitterBuilder, RawEmitResult},
-    AgentContext, AgentContextBuilder, Decision, EnforcementMode, InterceptionEmitter, Interceptor,
-    SpecVersion,
-};
+use agent_hooks::v08::{Decision, HookEmitter, HookEmitterBuilder, RawEmitResult};
 use serde_json::json;
 use std::{
     sync::{mpsc, Arc, Mutex},
@@ -104,34 +100,36 @@ fn runtime(dispatcher: Arc<dyn PolicyDispatcher>) -> Runtime {
     Runtime::new(manifest, Arc::new(NoAnnotators), dispatcher).expect("runtime")
 }
 
-/// A well-formed envelope: the emitter validates it before any
-/// interceptor runs, so a bare object would be denied as
-/// `host_error:context_invalid` before the dispatcher is reached.
-fn context() -> AgentContext {
-    AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1")
-        .pre_tool_call("tc-1", "wire_transfer", json!({"amount": 1}))
-}
-
-fn bounded_emitter(interceptor: AcsInterceptor) -> InterceptionEmitter {
-    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
-    emitter.set_timeout(DEADLINE);
-    emitter.register(Box::new(interceptor));
-    emitter
+/// Registers an activation over `dispatcher` on `builder` and builds the
+/// emitter: the only hook host surface the engine exposes.
+fn emitter_over(dispatcher: Arc<dyn PolicyDispatcher>, builder: HookEmitterBuilder) -> HookEmitter {
+    ActivatedPolicy::activate(runtime(dispatcher))
+        .expect("activation")
+        .register_hooks(builder, None)
+        .expect("register hooks")
+        .build()
+        .expect("build emitter")
 }
 
 /// Asserts the emission failed closed on the emitter's deadline, then
 /// releases the worker and checks the abandoned evaluation still ran to
 /// the end, on another thread.
 fn assert_timed_out(
-    record: &agent_hooks::InterceptionRecord,
+    outcome: &RawEmitResult,
     elapsed: Duration,
     release: &mpsc::Sender<()>,
     ran_on: &mpsc::Receiver<ThreadId>,
 ) {
     let _ = release.send(());
-    assert_eq!(record.verdict.decision, Decision::Deny);
+    assert!(!outcome.proceeds);
+    assert_eq!(outcome.verdict.decision, Decision::Deny);
     assert_eq!(
-        record.verdict.reason.as_deref(),
+        outcome.verdict.reason.as_deref(),
+        Some("host_error:interceptor_timeout")
+    );
+    assert_eq!(outcome.record.verdict.decision, Decision::Deny);
+    assert_eq!(
+        outcome.record.verdict.reason.as_deref(),
         Some("host_error:interceptor_timeout")
     );
     assert!(
@@ -149,35 +147,22 @@ fn assert_timed_out(
 }
 
 /// On a current-thread runtime this proves the yield: an inline
-/// evaluation would hold the only thread, and the timer could not run
-/// until the dispatcher returned.
+/// evaluation would hold the only thread, and the emitter's Tokio timer
+/// could not run until the dispatcher returned.
 #[tokio::test]
 async fn emitter_timeout_fires_while_the_dispatcher_blocks() {
     let (dispatcher, release, ran_on) = GatedDispatcher::new();
-    let mut emitter = bounded_emitter(AcsInterceptor::new(runtime(dispatcher)));
+    let deadline_ms = u64::try_from(DEADLINE.as_millis()).unwrap();
+    let emitter = emitter_over(
+        dispatcher,
+        HookEmitter::builder().with_default_timeout_ms(deadline_ms),
+    );
 
-    let mut ctx = context();
     let started = Instant::now();
-    let record = emitter.emit_unchecked(&mut ctx).await;
+    let outcome = emitter.emit_raw(V08_CONTEXT).await;
     let elapsed = started.elapsed();
 
-    assert_timed_out(&record, elapsed, &release, &ran_on);
-}
-
-/// An interceptor over an activated policy shares the activation, and
-/// must take the same worker path.
-#[tokio::test]
-async fn activated_policy_interceptor_yields_to_the_emitter_timeout() {
-    let (dispatcher, release, ran_on) = GatedDispatcher::new();
-    let policy = ActivatedPolicy::activate(runtime(dispatcher)).expect("activation");
-    let mut emitter = bounded_emitter(policy.interceptor());
-
-    let mut ctx = context();
-    let started = Instant::now();
-    let record = emitter.emit_unchecked(&mut ctx).await;
-    let elapsed = started.elapsed();
-
-    assert_timed_out(&record, elapsed, &release, &ran_on);
+    assert_timed_out(&outcome, elapsed, &release, &ran_on);
 }
 
 const V08_CONTEXT: &str = r#"{
@@ -483,20 +468,22 @@ intervention_points:
     });
 }
 
-/// A host that calls the interceptor itself gets the same yield, so its
-/// own `tokio::time::timeout` works too.
+/// A host that wraps an untimed emission in its own `tokio::time::timeout`
+/// gets the same yield, so its own deadline works too.
 #[tokio::test]
-async fn a_direct_caller_can_bound_intercept_with_a_timeout() {
+async fn a_host_can_bound_an_untimed_emission_with_its_own_timeout() {
     let (dispatcher, release, ran_on) = GatedDispatcher::new();
-    let interceptor = AcsInterceptor::new(runtime(dispatcher));
-    let ctx = context();
+    let emitter = emitter_over(
+        dispatcher,
+        HookEmitter::builder().with_default_timeout_ms(None),
+    );
 
     let started = Instant::now();
-    let outcome = tokio::time::timeout(DEADLINE, interceptor.intercept(&ctx)).await;
+    let outcome = tokio::time::timeout(DEADLINE, emitter.emit_raw(V08_CONTEXT)).await;
     let elapsed = started.elapsed();
     let _ = release.send(());
 
-    assert!(outcome.is_err(), "the timeout did not fire: {outcome:?}");
+    assert!(outcome.is_err(), "the timeout did not fire");
     assert!(
         elapsed < TOO_SLOW,
         "the call waited for the dispatcher instead of timing out: {elapsed:?}"
@@ -513,33 +500,38 @@ async fn a_direct_caller_can_bound_intercept_with_a_timeout() {
 async fn evaluation_runs_on_a_worker_and_returns_the_dispatcher_verdict() {
     let (dispatcher, release, ran_on) = GatedDispatcher::new();
     release.send(()).expect("the dispatcher holds the gate");
-    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
-    emitter.register(Box::new(AcsInterceptor::new(runtime(dispatcher))));
+    let emitter = emitter_over(
+        dispatcher,
+        HookEmitter::builder().with_default_timeout_ms(None),
+    );
 
-    let mut ctx = context();
-    let record = emitter.emit_unchecked(&mut ctx).await;
+    let outcome = emitter.emit_raw(V08_CONTEXT).await;
 
-    assert_eq!(record.verdict.decision, Decision::Allow);
-    assert_eq!(record.verdict.reason, None);
+    assert!(outcome.proceeds, "{:?}", outcome.verdict);
+    assert_eq!(outcome.record.verdict.decision, Decision::Allow);
+    assert_eq!(outcome.record.verdict.reason, None);
     let worker = ran_on.try_recv().expect("the dispatcher ran");
     assert_ne!(worker, thread::current().id());
 }
 
-/// Outside a tokio runtime there is no worker to hand the call to, so
-/// the interceptor evaluates inline on the calling thread and still
-/// returns the dispatcher's verdict. This is what a host on another
-/// executor gets, and what every engine test that drives the interceptor
-/// without `#[tokio::test]` relies on.
+/// Outside a tokio runtime there is no worker to hand the call to, so an
+/// untimed hook evaluates inline on the calling thread and still returns
+/// the dispatcher's verdict. This is what a host on another executor gets.
+/// (A timed hook without a runtime denies instead; see
+/// `hooks_v08::a_timed_binding_without_an_executor_denies_before_dispatch`.)
 #[test]
 fn without_a_runtime_evaluation_runs_inline() {
     let (dispatcher, release, ran_on) = GatedDispatcher::new();
     release.send(()).expect("the dispatcher holds the gate");
-    let interceptor = AcsInterceptor::new(runtime(dispatcher));
-    let ctx = context();
+    let emitter = emitter_over(
+        dispatcher,
+        HookEmitter::builder().with_default_timeout_ms(None),
+    );
 
-    let verdict = block_on(interceptor.intercept(&ctx));
+    let outcome = block_on(emitter.emit_raw(V08_CONTEXT));
 
-    assert_eq!(verdict.decision, Decision::Allow);
+    assert!(outcome.proceeds, "{:?}", outcome.verdict);
+    assert_eq!(outcome.verdict.decision, Decision::Allow);
     assert_eq!(
         ran_on.try_recv().expect("the dispatcher ran"),
         thread::current().id(),
