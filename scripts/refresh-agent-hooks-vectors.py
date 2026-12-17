@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -23,6 +24,7 @@ _LEGACY = "conformance/vectors"
 _TAG = re.compile(r"v-?[A-Za-z0-9][A-Za-z0-9._-]{0,125}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _VECTOR = re.compile(r"(AH-CTK-[0-9]+)(?:-[A-Za-z0-9._-]+)?\.json")
+_MAX_TREE_BYTES = 128 * 1024
 _MAX_FILE_BYTES = 1024 * 1024
 _MAX_CORPUS_BYTES = 8 * 1024 * 1024
 _MAX_VECTORS = 256
@@ -40,6 +42,8 @@ def _git(cwd: Path, deadline: float, command: str, *args: str) -> bytes:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise ValueError("timed out preparing the vector refresh")
+    # GIT_DIFF_OPTS takes precedence over Git's config and --unified option.
+    env = {**os.environ, "GIT_DIFF_OPTS": "--unified=3"} if command == "diff" else None
     result = subprocess.run(
         [
             "git",
@@ -56,6 +60,7 @@ def _git(cwd: Path, deadline: float, command: str, *args: str) -> bytes:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         check=False,
+        env=env,
         timeout=remaining,
     )
     if result.returncode == 0 or (
@@ -107,7 +112,11 @@ def _read_upstream(args: _Args, source: str, deadline: float) -> dict[str, bytes
     )
     if commit.strip() != args.commit.encode("ascii"):
         raise ValueError("the local tag does not resolve to the pinned commit")
-    listing = _git(args.upstream, deadline, "ls-tree", "-lz", f"{args.commit}:{source}")
+    tree = f"{args.commit}:{source}"
+    tree_size = _git(args.upstream, deadline, "cat-file", "-s", tree).strip()
+    if not tree_size.isdigit() or int(tree_size) > _MAX_TREE_BYTES:
+        raise ValueError("upstream vector directory exceeds the refresh size limit")
+    listing = _git(args.upstream, deadline, "ls-tree", "-lz", tree)
     if listing and not listing.endswith(b"\0"):
         raise ValueError("incomplete upstream tree listing")
     vectors: dict[str, bytes] = {}

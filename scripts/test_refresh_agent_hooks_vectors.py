@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _SCRIPT = Path(__file__).with_name("refresh-agent-hooks-vectors.py")
 _TAG = "v-rust-0.8.0-test"
@@ -110,7 +111,16 @@ class AgentHooksVectorRefreshTests(unittest.TestCase):
         stale = self.target / "AH-CTK-008.json"
         stale.write_bytes(b'{"id":"AH-CTK-008"}\n')
         (self.source / "AH-CTK-000.json").write_bytes(b"uncommitted upstream edit\n")
-        result = self._refresh()
+        with patch.dict(
+            _GIT_ENV,
+            {
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "diff.context",
+                "GIT_CONFIG_VALUE_0": "0",
+                "GIT_DIFF_OPTS": "--unified=0",
+            },
+        ):
+            result = self._refresh()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(stale.is_file())
         self.assertEqual(self.provenance.read_bytes(), original)
@@ -146,6 +156,16 @@ class AgentHooksVectorRefreshTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"tag does not resolve to the pinned commit", result.stderr)
+
+    def test_refuses_an_oversized_upstream_directory(self) -> None:
+        for index in range(1400):
+            (self.source / f"note-{index:04d}-{'x' * 60}.txt").write_bytes(b"note\n")
+        result = self._refresh(self._pin())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(
+            b"upstream vector directory exceeds the refresh size limit", result.stderr
+        )
 
     def test_refuses_invalid_vectors_without_emitting_a_partial_patch(self) -> None:
         for content, diagnostic in (
