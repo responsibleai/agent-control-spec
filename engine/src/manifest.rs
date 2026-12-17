@@ -10,7 +10,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
+use serde_saphyr::{localizer::Localizer, Location, Span};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
@@ -835,7 +837,7 @@ impl Manifest {
         let reported_limit = std::rc::Rc::clone(&parser_limit);
         let mut path = serde_path_to_error::Track::new();
         serde_saphyr::with_deserializer_from_str_with_options(
-            &normalized,
+            &normalized.text,
             serde_saphyr::options! {
                 strict_booleans: true,
                 no_schema: true,
@@ -886,15 +888,15 @@ impl Manifest {
             {
                 let location = err
                     .location()
-                    .map(|location| {
-                        format!(" at line {}, column {}", location.line(), location.column())
-                    })
+                    .map(|location| format!(" at {}", normalized.coordinates(location)))
                     .unwrap_or_default();
                 RuntimeError::ResourceLimitExceeded(format!("{prefix}{message}{location}"))
             } else {
                 RuntimeError::ManifestInvalid(format!(
                     "{prefix}{}",
-                    err.render_with_formatter(&serde_saphyr::UserMessageFormatter)
+                    err.render_with_formatter(
+                        &serde_saphyr::UserMessageFormatter.with_localizer(&normalized)
+                    )
                 ))
             }
         })
@@ -1867,12 +1869,67 @@ fn canonicalize_manifest_path(
     })
 }
 
+struct NormalizedManifestYaml<'a> {
+    text: Cow<'a, str>,
+    line_offsets: Vec<RemovedYamlLines>,
+}
+
+struct RemovedYamlLines {
+    normalized_end: u64,
+    cumulative: u64,
+}
+
+impl NormalizedManifestYaml<'_> {
+    fn coordinates(&self, location: Location) -> String {
+        let span = location.span();
+        let mut line = location.line();
+        if !self.line_offsets.is_empty() && span != Span::UNKNOWN {
+            // Scanner errors can carry only a character offset, even for string input.
+            let offset = span.byte_offset().unwrap_or_else(|| {
+                self.text
+                    .char_indices()
+                    .nth(span.offset() as usize)
+                    .map_or(self.text.len(), |(index, _)| index) as u64
+            });
+            let preceding = self
+                .line_offsets
+                .partition_point(|entry| entry.normalized_end <= offset);
+            if let Some(entry) = self.line_offsets[..preceding].last() {
+                line += entry.cumulative;
+            }
+        }
+        format!("line {line}, column {}", location.column())
+    }
+}
+
+impl Localizer for NormalizedManifestYaml<'_> {
+    fn attach_location<'a>(&self, base: Cow<'a, str>, location: Location) -> Cow<'a, str> {
+        if location == Location::UNKNOWN {
+            base
+        } else {
+            Cow::Owned(format!("{base} at {}", self.coordinates(location)))
+        }
+    }
+
+    fn alias_defined_at(&self, defined: Location) -> String {
+        format!(" (defined at {})", self.coordinates(defined))
+    }
+
+    fn alias_used_at(&self, used: Location) -> String {
+        if used == Location::UNKNOWN {
+            String::new()
+        } else {
+            format!(" (used at {})", self.coordinates(used))
+        }
+    }
+}
+
 // Preserve legacy numeric strings and YAML 1.2 boolean capitalization.
 // Token spans distinguish scalar syntax from string content and comments.
 fn preserve_scalar_types(
     input: &str,
     limits: Limits,
-) -> Result<std::borrow::Cow<'_, str>, RuntimeError> {
+) -> Result<NormalizedManifestYaml<'_>, RuntimeError> {
     use serde_saphyr::granit_parser::{self, ErrorKind, Event, Parser, ScalarStyle};
 
     let parser = Parser::new_from_str_with_options(
@@ -1884,6 +1941,8 @@ fn preserve_scalar_types(
         },
     );
     let mut output = String::new();
+    let mut line_offsets = Vec::new();
+    let mut cumulative_removed_lines = 0;
     let mut copied = 0;
     let mut documents = 0;
     for (events, event) in parser.enumerate() {
@@ -2122,28 +2181,48 @@ fn preserve_scalar_types(
                 .map_err(|error| RuntimeError::ManifestInvalid(error.to_string()))?,
             );
         }
-        if block {
+        let replaced = input
+            .get(replacement_start..range.end)
+            .ok_or_else(|| invalid("invalid YAML scalar source range"))?;
+        let (replaced, tail) = if block {
             // Block spans consume separators before the next node; retain their layout.
-            let replaced = input
-                .get(replacement_start..range.end)
-                .ok_or_else(|| invalid("invalid YAML block scalar range"))?;
-            let tail = &replaced[replaced.trim_end_matches(char::is_whitespace).len()..];
-            let removed_lines = replaced.bytes().filter(|byte| *byte == b'\n').count();
-            let tail_lines = tail.bytes().filter(|byte| *byte == b'\n').count();
-            output.extend(std::iter::repeat_n(
-                '\n',
-                removed_lines.saturating_sub(tail_lines),
-            ));
-            output.push_str(tail);
+            let content = replaced.trim_end_matches(char::is_whitespace);
+            (content, &replaced[content.len()..])
+        } else {
+            (replaced, "")
+        };
+        let retained_lines = if block {
+            replaced.bytes().filter(|&byte| byte == b'\n').count()
+        } else {
+            0
+        };
+        output.extend(std::iter::repeat_n('\n', retained_lines));
+        let original_lines = replaced
+            .bytes()
+            .enumerate()
+            .filter(|&(index, byte)| {
+                byte == b'\n'
+                    || (byte == b'\r' && replaced.as_bytes().get(index + 1) != Some(&b'\n'))
+            })
+            .count();
+        if original_lines > retained_lines {
+            // Even a following token on the same normalized line needs the offset.
+            cumulative_removed_lines += (original_lines - retained_lines) as u64;
+            line_offsets.push(RemovedYamlLines {
+                normalized_end: output.len() as u64,
+                cumulative: cumulative_removed_lines,
+            });
         }
+        output.push_str(tail);
         copied = range.end;
     }
-    if copied == 0 {
-        Ok(std::borrow::Cow::Borrowed(input))
+    let text = if copied == 0 {
+        Cow::Borrowed(input)
     } else {
         output.push_str(&input[copied..]);
-        Ok(std::borrow::Cow::Owned(output))
-    }
+        Cow::Owned(output)
+    };
+    Ok(NormalizedManifestYaml { text, line_offsets })
 }
 
 fn parse_manifest_source(

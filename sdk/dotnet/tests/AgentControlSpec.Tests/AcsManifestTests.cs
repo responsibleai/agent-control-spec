@@ -91,6 +91,46 @@ public sealed class AcsManifestTests
             () => AcsManifest.Validate("agent_control_specification_version: ["));
     }
 
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void ValidationAndDiagnosticsReportSourceLineAfterTaggedScalar(string lineEnding)
+    {
+        const string source = """
+            agent_control_specification_version: 0.4.0-alpha.1
+            metadata: {value: !!int "1\
+              2"}
+            policies: {p: {type: test}}
+            intervention_points:
+              input:
+                policy_target: "$.input"
+                policy: {id: p}
+            """;
+        string valid = source.ReplaceLineEndings(lineEnding);
+        AcsManifest.Validate(valid);
+        string invalid = valid.Replace("policy: {id: p}", "policy: [p]", StringComparison.Ordinal);
+
+        var textError = Assert.Throws<ManifestInvalidException>(() => AcsManifest.Validate(invalid));
+        var diagnostic = Assert.Single(AcsManifestTools.Diagnostics(invalid));
+        Assert.Equal("runtime_error:manifest_invalid", diagnostic.Code);
+
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, invalid);
+            var fileError = Assert.Throws<ManifestInvalidException>(() => AcsManifest.ValidateFile(path));
+            foreach (string message in new[] { textError.Message, diagnostic.Message, fileError.Message })
+            {
+                Assert.Contains("intervention_points.input.policy", message);
+                Assert.Contains("at line 8, column ", message);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [Fact]
     public void InteriorNulDoesNotTruncateTheDocument()
     {
