@@ -1281,8 +1281,10 @@ def test_hosted_bounds_identity_stream(stall: bool) -> None:
         (
             "namedPolicy",
             "subscription",
-            "/subscriptions/00000000-0000-0000-0000-000000000000"
-            "/providers/Microsoft.CognitiveServices/raiPolicy",
+            (
+                "/subscriptions/00000000-0000-0000-0000-000000000000"
+                "/providers/Microsoft.CognitiveServices/raiPolicy"
+            ),
             "sub-etag-1",
             "did not evaluate the pinned primary",
         ),
