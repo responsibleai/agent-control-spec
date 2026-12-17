@@ -25,6 +25,7 @@ use agent_hooks::{
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 
 mod common;
@@ -290,11 +291,8 @@ impl Harness for AcsReferenceHost {
     }
 }
 
-/// The result the committed report records. The counts are pinned so a
-/// capability dropped from the harness, a vector deleted from the
-/// vendored corpus, or a regression that turns a pass into a skip fails
-/// this test instead of silently rewriting `REPORT.md`.
-const EXPECTED_VECTORS: usize = 73;
+/// The committed report's outcome baseline. The corpus size and digest
+/// are checked against PROVENANCE.md separately.
 const EXPECTED_PASSED: usize = 46;
 const EXPECTED_FAILED: usize = 0;
 /// Skipped vectors by the undeclared capability that gates them.
@@ -324,22 +322,62 @@ struct Provenance {
 fn read_provenance() -> Provenance {
     let text = std::fs::read_to_string(conformance_dir().join("PROVENANCE.md"))
         .expect("read conformance/agent-hooks/PROVENANCE.md");
+    parse_provenance(&text)
+}
+
+fn parse_provenance(text: &str) -> Provenance {
+    assert_eq!(
+        text.lines().filter(|line| *line == "## Source").count(),
+        1,
+        "PROVENANCE.md must contain exactly one Source section"
+    );
+    let source = text
+        .lines()
+        .skip_while(|line| *line != "## Source")
+        .skip(1)
+        .take_while(|line| !line.starts_with("## "));
     // `- Label: `value`` or `- Label: value (note)`: the first token.
     let field = |label: &str| -> String {
         let prefix = format!("- {label}: ");
-        text.lines()
-            .find_map(|line| line.strip_prefix(&prefix))
-            .map(|rest| rest.trim_start_matches('`'))
-            .and_then(|rest| rest.split(['`', ' ']).next())
-            .unwrap_or_else(|| panic!("PROVENANCE.md has no `- {label}:` line"))
+        let mut fields = source.clone().filter_map(|line| line.strip_prefix(&prefix));
+        let entry = fields
+            .next()
+            .unwrap_or_else(|| panic!("PROVENANCE.md Source has no `- {label}:` line"));
+        assert!(
+            fields.next().is_none(),
+            "PROVENANCE.md Source repeats `- {label}:`"
+        );
+        entry
+            .trim_start_matches('`')
+            .split(['`', ' '])
+            .next()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| panic!("PROVENANCE.md Source has an empty `- {label}:` value"))
             .to_owned()
     };
+    let files = field("Files").parse().expect("PROVENANCE.md file count");
+    assert!(files > 0, "PROVENANCE.md must pin a non-empty corpus");
     Provenance {
         tag: field("Tag"),
         commit: field("Commit"),
-        files: field("Files").parse().expect("PROVENANCE.md file count"),
+        files,
         digest: field("Digest"),
     }
+}
+
+#[test]
+fn provenance_ignores_labels_outside_the_source_section() {
+    let provenance = parse_provenance(
+        "- Tag: `example`\n\n\
+         ## Source\n\n\
+         - Tag: `v0.1.0-beta.2`\n\
+         - Commit: `release-commit`\n\
+         - Files: 73\n\
+         - Digest: `release-digest`\n\n\
+         ## Refresh\n\
+         - Tag: `another-example`\n",
+    );
+    assert_eq!(provenance.tag, "v0.1.0-beta.2");
 }
 
 /// The `agent-hooks-sdk` version the engine resolves, read from the
@@ -424,9 +462,11 @@ fn vector_digest_ignores_crlf_conversion_but_not_content_edits() {
 
 #[test]
 fn vendored_vectors_match_the_provenance_digest() {
-    let provenance = read_provenance();
-    let dir = conformance_dir().join("vectors");
-    let lines: Vec<String> = std::fs::read_dir(&dir)
+    verify_vendored_vectors(&conformance_dir().join("vectors"), &read_provenance());
+}
+
+fn verify_vendored_vectors(dir: &Path, provenance: &Provenance) {
+    let lines: Vec<String> = std::fs::read_dir(dir)
         .expect("list vendored vectors")
         .map(|entry| entry.expect("directory entry").file_name())
         .filter_map(|name| name.into_string().ok())
@@ -459,13 +499,8 @@ fn vendored_vectors_match_the_provenance_digest() {
 async fn reference_host_passes_the_agent_hooks_conformance_corpus() {
     let provenance = read_provenance();
     let dir = conformance_dir().join("vectors");
+    verify_vendored_vectors(&dir, &provenance);
     let vectors = load_vectors(&dir).expect("load vendored vectors");
-    assert_eq!(
-        vectors.len(),
-        EXPECTED_VECTORS,
-        "expected the full {EXPECTED_VECTORS}-vector corpus, got {}",
-        vectors.len()
-    );
     assert_eq!(
         vectors.len(),
         provenance.files,
@@ -526,6 +561,24 @@ async fn reference_host_passes_the_agent_hooks_conformance_corpus() {
             .or_default()
             .push((id.clone(), part.clone()));
     }
+
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(failures.len(), EXPECTED_FAILED);
+    assert_eq!(
+        passed, EXPECTED_PASSED,
+        "pass count changed; if the change is intended, update the pinned \
+         expectation, the regenerated REPORT.md and the CHANGELOG entry together"
+    );
+    let skip_counts: Vec<(&str, usize)> = skips_by_capability
+        .iter()
+        .map(|(capability, ids)| (capability.as_str(), ids.len()))
+        .collect();
+    assert_eq!(
+        skip_counts, EXPECTED_SKIPS,
+        "skip inventory changed; a pass turned into a skip or a declared \
+         capability was dropped. If intended, update the pinned expectation, \
+         the regenerated REPORT.md and the CHANGELOG entry together"
+    );
 
     // Persist the report next to the vendored corpus so the conformance
     // claim carries its evidence and the AGENT-HOOKS-0.1 section 13.3
@@ -619,24 +672,6 @@ async fn reference_host_passes_the_agent_hooks_conformance_corpus() {
         report.push('\n');
     }
     std::fs::write(conformance_dir().join("REPORT.md"), report).expect("write conformance report");
-
-    assert!(failures.is_empty(), "{failures:#?}");
-    assert_eq!(failures.len(), EXPECTED_FAILED);
-    assert_eq!(
-        passed, EXPECTED_PASSED,
-        "pass count changed; if the change is intended, update the pinned \
-         expectation, the regenerated REPORT.md and the CHANGELOG entry together"
-    );
-    let skip_counts: Vec<(&str, usize)> = skips_by_capability
-        .iter()
-        .map(|(capability, ids)| (capability.as_str(), ids.len()))
-        .collect();
-    assert_eq!(
-        skip_counts, EXPECTED_SKIPS,
-        "skip inventory changed; a pass turned into a skip or a declared \
-         capability was dropped. If intended, update the pinned expectation, \
-         the regenerated REPORT.md and the CHANGELOG entry together"
-    );
 }
 
 /// A policy that denies wire transfers above a threshold with an
