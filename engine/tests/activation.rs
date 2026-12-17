@@ -298,42 +298,58 @@ intervention_points:
     assert_eq!(verdict.decision.as_str(), "deny");
 }
 
-/// A host on the emitter path must be able to use an activated policy,
-/// or activation and the documented integration surface would be
-/// mutually exclusive.
+/// A host on the Agent Hooks 0.8 emitter path must be able to use an
+/// activated policy, or activation and the documented integration surface
+/// would be mutually exclusive.
 #[test]
-fn activation_is_usable_through_the_interceptor_surface() {
-    use agent_hooks::Interceptor;
+fn activation_is_usable_through_the_hook_emitter() {
+    use agent_hooks::v08::{HookEmitter, InterceptionPoint as HookPoint};
 
     let dir = bank_agent_dir();
     let policy = ActivatedPolicy::activate_from_path(dir.join("manifest.bench.yaml")).unwrap();
-    let interceptor = policy.interceptor();
-    // An emitter names the point in the context; a recorded snapshot on
-    // its own does not carry it, which is why the direct API takes the
-    // point as an argument and this one reads it.
-    let mut context = snapshot("pre_tool_call");
-    context
-        .as_object_mut()
+    let emitter = policy
+        .register_hooks(HookEmitter::builder().with_default_timeout_ms(None), None)
         .unwrap()
-        .insert("interception_point".to_string(), json!("pre_tool_call"));
+        .build()
+        .unwrap();
+    // A recorded snapshot carries neither the 0.8 envelope members nor the
+    // point; the emitter request needs both. The binding replaces `agent`
+    // with host-supplied identity (none here), so the direct path gets the
+    // same snapshot without it.
+    let mut request = snapshot("pre_tool_call");
+    let members = request.as_object_mut().unwrap();
+    members.remove("agent");
+    members.insert("spec".to_string(), json!("agent-hooks/0.8"));
+    members.insert("interception_point".to_string(), json!("pre_tool_call"));
+    members.insert("timestamp".to_string(), json!("2026-01-01T00:00:00Z"));
+    let request_text = request.to_string();
 
-    let direct = policy
-        .evaluate(InterceptionPoint::PreToolCall, context.clone())
-        .verdict;
-    let through_emitter = futures_lite_block_on(
-        interceptor.intercept(context.as_object().expect("snapshot is an object")),
-    );
+    let direct = agent_control_spec::wire::serialize_hook_response(
+        HookPoint::PreToolCall,
+        policy.evaluate(InterceptionPoint::PreToolCall, request.clone()),
+        &request_text,
+    )
+    .unwrap();
+    let direct: JsonValue = serde_json::from_str(&direct).unwrap();
+    let through_emitter = futures_lite_block_on(emitter.emit_raw(&request_text));
+    let emitted: JsonValue =
+        serde_json::from_str(through_emitter.verdict.raw.as_raw_str()).unwrap();
 
     assert_eq!(
-        serde_json::to_value(&direct).unwrap(),
-        serde_json::to_value(&through_emitter).unwrap(),
+        direct["verdict"], emitted,
         "the emitter path and the direct path must agree"
     );
-    assert_eq!(interceptor.name().as_deref(), Some("acs"));
+    let slots = through_emitter
+        .record
+        .verdicts
+        .as_ref()
+        .expect("per-interceptor verdicts");
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].name.as_deref(), Some("acs"));
 }
 
-/// Minimal executor: this crate has no async runtime dependency and the
-/// interceptor trait is the only async surface here.
+/// Minimal executor: this test file has no async runtime and the emitter
+/// is the only async surface here.
 fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
     use std::task::{Context, Poll, Waker};
     let mut context = Context::from_waker(Waker::noop());

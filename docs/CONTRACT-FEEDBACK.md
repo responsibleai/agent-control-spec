@@ -18,9 +18,11 @@ Resolved in agent-hooks `0.1.0-alpha.3` (surfaced against
    trait's `run()` returned `ctk::RunRecord`, which was private.
    Resolved: `RunRecord`, `VectorResult`, and `IdentityPair` are
    exported from `agent_hooks::ctk` (with `async_trait` re-exported).
-   Adopted here: `engine/tests/agent_hooks_conformance.rs` implements
-   the trait directly and runs the corpus under the adapter name
-   `agent-control-spec-reference-host`.
+   Adopted here: the 0.1 conformance harness implemented the trait
+   directly and ran the corpus under the adapter name
+   `agent-control-spec-reference-host`. (That harness was later replaced
+   by the repo-local Agent Hooks 0.8 harness in
+   `engine/tests/agent_hooks_conformance/`.)
 2. **`InterceptionPoint` lacks `Ord` and `Display`.** Deterministic
    ordered maps keyed by interception point and human-readable
    diagnostics both need them. Resolved: upstream derives `Ord`
