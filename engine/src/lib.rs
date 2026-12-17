@@ -1,18 +1,20 @@
 // Copyright (c) Microsoft. All rights reserved.
 
 //! Agent Control Specification: a stateless policy decision runtime
-//! implementing the agent-hooks interceptor contract.
+//! for Agent Hooks 0.8 hosts.
 //!
 //! [Agent Hooks](https://github.com/responsibleai/agent-hooks) owns the
 //! host's request and response contract, including composition and
 //! enforcement. This crate owns manifest binding, policy dispatchers
 //! (Cedar, Rego, custom), annotators, and policy output normalization.
-//! New Rust hosts use [`ActivatedPolicy::register_hooks`] with the Agent
-//! Hooks 0.8 emitter. [`AcsInterceptor`] retains the 0.1 contract.
+//! Rust hosts register a policy with an Agent Hooks 0.8 emitter through
+//! [`ActivatedPolicy::register_hooks`]. That is the only hook host API:
+//! this crate no longer ships an Agent Hooks 0.1 interceptor, and there is
+//! no wire-version selector or 0.1 fallback.
 //!
 //! With the `tokio` feature and a Tokio runtime on the calling thread,
-//! emitter integrations offload evaluations so the emitter can time out
-//! while a synchronous dispatcher is still running.
+//! the binding offloads evaluations so the emitter can time out while a
+//! synchronous dispatcher is still running.
 
 pub type JsonValue = serde_json::Value;
 
@@ -25,7 +27,7 @@ pub use constants::reserved_reason;
 pub mod dispatchers;
 pub mod error;
 mod hex;
-pub mod interceptor;
+mod interceptor;
 pub mod limits;
 pub mod manifest;
 mod manifest_deserializer;
@@ -46,11 +48,11 @@ pub mod telemetry;
 pub mod tool_projection;
 pub mod wire;
 
-// The interception contract, re-exported for consumers that want a
-// single dependency.
+// The engine's evaluation result types, re-exported for consumers that
+// want a single dependency. These describe `Runtime` and `StreamSession`
+// results; they are not a hook host API.
 pub use agent_hooks::{
-    AgentContext, Decision, EnforcementMode, Evidence, InterceptionPoint, Interceptor, Transform,
-    Verdict, Warning,
+    Decision, EnforcementMode, Evidence, InterceptionPoint, Transform, Verdict, Warning,
 };
 
 pub use activation::ActivatedPolicy;
@@ -68,7 +70,6 @@ pub use dispatchers::{
     ClassifierAnnotator, DefaultAnnotatorDispatcher, EndpointAnnotator, LlmAnnotator,
 };
 pub use error::RuntimeError;
-pub use interceptor::AcsInterceptor;
 pub use limits::Limits;
 pub use manifest::{InterventionPointConfig, Manifest, ToolConfig, SUPPORTED_VERSIONS};
 #[cfg(feature = "opa")]

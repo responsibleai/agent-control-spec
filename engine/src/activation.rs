@@ -268,26 +268,11 @@ impl ActivatedPolicy {
         crate::interceptor::register_hooks(self.clone(), builder, agent_id)
     }
 
-    /// This policy version as a legacy Agent Hooks 0.1 [`agent_hooks::Interceptor`].
-    /// The interceptor shares the activation, without loading or compiling
-    /// the policy again. New hosts should use [`Self::register_hooks`].
-    pub fn interceptor(&self) -> crate::AcsInterceptor {
-        crate::AcsInterceptor::from_activated(self.clone())
-    }
-
     /// The runtime this policy version evaluates through, for a host
     /// that needs the lower-level surface: telemetry, limits, or the
     /// whole-context [`Runtime::evaluate`] rather than a named point.
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
-    }
-
-    /// The runtime as an owned handle, for the interceptor's worker
-    /// path: the worker outlives the call that started it, so it needs
-    /// its own reference. Clones the `Arc`, never the manifest.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn shared_runtime(&self) -> Arc<Runtime> {
-        Arc::clone(&self.runtime)
     }
 
     /// The manifest this version activated, for a host that reports or

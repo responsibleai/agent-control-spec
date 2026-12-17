@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Agent Hooks 0.8 is the default wire format for new Rust integrations.**
+- **Agent Hooks 0.8 is the Rust engine's hook wire format.**
   Register the policy with `ActivatedPolicy::register_hooks`; no ACS
   wire-version setting is needed. This path supports whole-target transforms
   and optional host-configured agent identity. ACS now pins
@@ -11,6 +11,39 @@
   in-process Rego dispatchers use the remaining hook budget. When the emitter
   stops waiting, ACS aborts queued evaluations and stops admitting further
   dispatch for that call.
+- **Breaking (Rust): the engine's Agent Hooks host API is 0.8 only.** The
+  0.1 hook host adapter is removed, with no feature flag, wire-version
+  selector or fallback. Removed items:
+  - `agent_control_spec::AcsInterceptor`
+  - `ActivatedPolicy::interceptor()`
+  - the public `interceptor` module
+  - the `AgentContext` and `Interceptor` re-exports
+
+  `Decision`, `EnforcementMode`, `Evidence`, `InterceptionPoint`, `Transform`,
+  `Verdict` and `Warning` are still re-exported. They describe `Runtime` and
+  `StreamSession` results.
+
+  - Migration: replace `policy.interceptor()` registered on an
+    `InterceptionEmitter` with
+    `policy.register_hooks(HookEmitter::builder(), agent_id)?.build()?`, and
+    emit `agent_hooks::v08` requests.
+  - Rollback: pin the previous release, `agent-control-spec = "=0.4.0-beta.2"`,
+    which still ships the 0.1 `AcsInterceptor`. Also pin the Agent Hooks 0.1
+    `agent-hooks-sdk` it was built against and follow that release's README;
+    it does not compile against `agent-hooks-sdk` 0.8.
+
+  The .NET SDK is already 0.8-only (see .NET SDK 0.5.0-beta.3). The Python
+  and Node packages are unchanged and remain on Agent Hooks 0.1 until
+  upstream ships 0.8 runtimes for those languages.
+- Conformance: the vendored Agent Hooks 0.1 corpus and its CTK
+  reference-host harness are replaced by the upstream Agent Hooks 0.8 corpus
+  (117 vectors from `responsibleai/agent-hooks` `79aa6d9`, tag
+  `v-rust-0.8.0-beta.1`, MIT) under `conformance/agent-hooks/0.8/vectors/`.
+  A repo-local port of the upstream 0.8 harness runs them in
+  `engine/tests/agent_hooks_conformance/`. Results: 113 passed, 0 failed,
+  and 4 skipped (`incremental_output`, `AH-CTK-110` to `AH-CTK-113`).
+  The timeout, executor and evidence-cap record tests now drive
+  `register_hooks` through the 0.8 emitter.
 
 ## .NET SDK 0.5.0-beta.3
 

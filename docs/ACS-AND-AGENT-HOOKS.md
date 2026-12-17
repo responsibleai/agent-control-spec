@@ -116,8 +116,17 @@ The Python `AcsInterceptor` runs synchronously. Before using this path with
 blocking policies in an async service, follow the
 [SDK's async guidance](../sdk/python/README.md#activating-a-policy-version).
 Awaiting the emitter does not make synchronous policy evaluation nonblocking.
-In Rust with the `tokio` feature, in .NET and in Node, `intercept` evaluates
-on a worker, so the emitter's timeout can fire while it waits.
+In .NET and in Node, `intercept` evaluates on a worker, so the emitter's
+timeout can fire while it waits.
+
+This guide covers Agent Hooks 0.1, which the Python and Node packages still
+use until upstream ships 0.8 runtimes for those languages. The Rust engine is
+Agent Hooks 0.8 only: it has no `AcsInterceptor`. Register a policy on an
+`agent_hooks::v08::HookEmitterBuilder` with
+`ActivatedPolicy::register_hooks`, as the [README](../README.md#status)
+shows. With the `tokio` feature, that binding evaluates on a blocking worker,
+so the emitter's timeout can fire while it waits. Choose the 0.8 composition
+profile with `HookEmitterBuilder::with_composition_profile`.
 
 ## 4. Execute only after the combined decision permits it
 
