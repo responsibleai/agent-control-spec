@@ -289,7 +289,15 @@ pub struct UreqHttpTransport;
 
 impl HttpTransport for UreqHttpTransport {
     fn send(&self, request: TransportRequest) -> Result<TransportResponse, String> {
-        http::send_transport_request(request)
+        http::send_transport_request(request, None)
+    }
+}
+
+pub(super) struct DeadlineHttpTransport(pub(super) Option<std::time::Instant>);
+
+impl HttpTransport for DeadlineHttpTransport {
+    fn send(&self, request: TransportRequest) -> Result<TransportResponse, String> {
+        http::send_transport_request(request, self.0)
     }
 }
 

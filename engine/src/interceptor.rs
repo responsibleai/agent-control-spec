@@ -1,6 +1,6 @@
 // Copyright (c) Microsoft. All rights reserved.
 
-//! The agent-hooks interceptor: ACS's integration surface.
+//! The legacy Agent Hooks 0.1 interceptor.
 //!
 //! A host registers [`AcsInterceptor`] with its agent-hooks emitter.
 //! On every emission the interceptor resolves the interception point
@@ -18,6 +18,9 @@ use agent_hooks::{AgentContext, Interceptor, Verdict};
 use async_trait::async_trait;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
+
+mod hooks_v08;
+pub(crate) use hooks_v08::register_hooks;
 
 /// Wraps a [`Runtime`] as an agent-hooks [`Interceptor`].
 pub struct AcsInterceptor {

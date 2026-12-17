@@ -13,6 +13,7 @@
 use crate::policy::PreparedPolicyInvocation;
 use crate::runtime::PolicyDispatcher;
 use crate::{JsonValue, Limits, RuntimeError};
+use std::time::Instant;
 
 #[cfg(feature = "cedar")]
 use crate::cedar::CedarBuiltinDispatcher;
@@ -85,11 +86,25 @@ impl PolicyDispatcher for BindingPolicyDispatcher {
     }
 
     fn evaluate(&self, invocation: &PreparedPolicyInvocation) -> Result<JsonValue, RuntimeError> {
+        self.evaluate_with_deadline(invocation, None)
+    }
+
+    fn evaluate_with_deadline(
+        &self,
+        invocation: &PreparedPolicyInvocation,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
+        #[cfg(not(any(feature = "rego", feature = "opa")))]
+        let _ = deadline;
         match invocation {
             #[cfg(feature = "rego")]
-            PreparedPolicyInvocation::Rego(_) => self.rego.evaluate(invocation),
+            PreparedPolicyInvocation::Rego(_) => {
+                self.rego.evaluate_with_deadline(invocation, deadline)
+            }
             #[cfg(all(not(feature = "rego"), feature = "opa"))]
-            PreparedPolicyInvocation::Rego(_) => self.opa.evaluate(invocation),
+            PreparedPolicyInvocation::Rego(_) => {
+                self.opa.evaluate_with_deadline(invocation, deadline)
+            }
             #[cfg(not(any(feature = "rego", feature = "opa")))]
             PreparedPolicyInvocation::Rego(_) => Err(RuntimeError::PolicyInvocationFailed(
                 "Rego policies require the 'rego' or 'opa' feature or a host dispatcher"

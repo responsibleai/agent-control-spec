@@ -214,7 +214,11 @@ public sealed class ActivatedPolicy : IDisposable
     /// all there.
     /// </remarks>
     /// <param name="point">The intervention point to evaluate.</param>
-    /// <param name="contextJson">The agent context, as a JSON object.</param>
+    /// <param name="contextJson">
+    /// A trusted, host-prepared ACS snapshot as a JSON object, not an untrusted
+    /// Agent Hooks request. If no host agent ID was configured, snapshot
+    /// identity is unchanged. For incoming hook data, use the typed overload.
+    /// </param>
     /// <exception cref="ObjectDisposedException">The policy was disposed.</exception>
     /// <exception cref="AgentControlSpecNativeException">
     /// The context is not a JSON object, or the boundary failed.
@@ -226,7 +230,7 @@ public sealed class ActivatedPolicy : IDisposable
         var wireName = InterceptionPointMetadata.Get(point).WireName;
         var engineJson = AcsVerdictAdapter.PrepareEngineContextJson(contextJson, _agentId);
         var wire = Native.PolicyEvaluate(_handle, wireName, engineJson);
-        return AcsVerdictAdapter.ToHookVerdict(point, contextJson, wire);
+        return AcsVerdictAdapter.ToHookVerdict(point, wire);
     }
 
     /// <summary>
@@ -247,7 +251,7 @@ public sealed class ActivatedPolicy : IDisposable
         }
         var engineJson = AcsVerdictAdapter.PrepareEngineContext(wireRequest, point, _agentId);
         var wire = Native.PolicyEvaluate(_handle, InterceptionPointMetadata.Get(point).WireName, engineJson);
-        return AcsVerdictAdapter.ToHookVerdict(point, engineJson, wire);
+        return AcsVerdictAdapter.ToHookVerdict(point, wire);
     }
 
     private static IReadOnlyList<InterceptionPoint> ReadInterventionPoints(

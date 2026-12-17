@@ -36,6 +36,7 @@ name = "agent-control-spec-ffi"
 version = "0.4.0-beta.2"
 dependencies = [
  "agent-control-spec",
+ "agent-hooks-sdk",
  "serde_json",
 ]
 
@@ -52,9 +53,9 @@ dependencies = [
 
 [[package]]
 name = "agent-hooks-sdk"
-version = "0.1.0-beta.3"
+version = "0.8.0-beta.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a634815f39911c36d1abaa9e2aff7e255e5a0d47723005b5d53a66650d0305c"
+checksum = "b2b92f9942eda33f68a908a939353e419f5b7a6a44afa0a2c40320798afbb63b"
 dependencies = [
  "async-trait",
  "futures-util",
