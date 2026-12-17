@@ -436,6 +436,20 @@ impl PolicyDispatcher for OpaPolicyDispatcher {
             ))),
         }
     }
+
+    fn evaluate_with_deadline(
+        &self,
+        invocation: &PreparedPolicyInvocation,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
+        if deadline.is_some() {
+            return Err(RuntimeError::PolicyInvocationFailed(
+                "OPA CLI does not support a hook deadline across subprocess I/O; use in-process Rego"
+                    .into(),
+            ));
+        }
+        self.evaluate(invocation)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -580,6 +594,27 @@ mod tests {
             OpaRegoRunner::new(),
             OpaRegoRunner::new().with_limits(crate::Limits::default())
         );
+    }
+
+    #[test]
+    fn a_timed_hook_does_not_launch_the_opa_cli() {
+        use super::{OpaPolicyDispatcher, PolicyDispatcher, PreparedPolicyInvocation};
+        use std::time::{Duration, Instant};
+
+        let invocation = PreparedPolicyInvocation::Rego(crate::RegoPolicyInvocation {
+            query: "true".into(),
+            bundle: None,
+            inline_bundle: None,
+            adapter_config: Default::default(),
+            input: serde_json::json!({}),
+            canonical_input: "{}".into(),
+        });
+        let work = tempfile::tempdir().unwrap();
+        let runner = OpaRegoRunner::new().with_executable(work.path().join("opa"));
+        let error = OpaPolicyDispatcher::with_runner(runner)
+            .evaluate_with_deadline(&invocation, Some(Instant::now() + Duration::from_secs(5)))
+            .unwrap_err();
+        assert!(error.detail().contains("subprocess I/O"), "{error}");
     }
 
     #[test]

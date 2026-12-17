@@ -9,26 +9,26 @@ policies:
     query: data.agent_control_specification.medical_records_assistant_guardrails.verdict
 intervention_points:
   input:
-    policy_target: $.input
+    policy_target: $.input.content
     policy_target_kind: user_input
     annotations:
       input_risk:
-        from: $.input.value
+        from: $target
     policy:
       id: medical_records_assistant_guardrails
       query: data.agent_control_specification.medical_records_assistant_guardrails.input_verdict
   pre_model_call:
-    policy_target: $.model_request
+    policy_target: $.messages
     policy_target_kind: model_request
     policy:
       id: medical_records_assistant_guardrails
       query: data.agent_control_specification.medical_records_assistant_guardrails.pre_model_call_verdict
   post_model_call:
-    policy_target: $.model_response
+    policy_target: $.response.content
     policy_target_kind: model_response
     annotations:
       phi_scan:
-        from: $.model_response.value
+        from: $target
     policy:
       id: medical_records_assistant_guardrails
       query: data.agent_control_specification.medical_records_assistant_guardrails.post_model_call_verdict
@@ -37,27 +37,27 @@ intervention_points:
     policy_target_kind: tool_args
     annotations:
       access_scope:
-        from: $.tool_call.args
+        from: $target
     policy:
       id: medical_records_assistant_guardrails
       query: data.agent_control_specification.medical_records_assistant_guardrails.pre_tool_call_verdict
     tool_name_from: $.tool_call.name
   post_tool_call:
-    policy_target: $.tool_result
+    policy_target: $.tool_result.value
     policy_target_kind: tool_result
     annotations:
       phi_scan:
-        from: $.tool_result.value
+        from: $target
     policy:
       id: medical_records_assistant_guardrails
       query: data.agent_control_specification.medical_records_assistant_guardrails.post_tool_call_verdict
     tool_name_from: $.tool_call.name
   output:
-    policy_target: $.output
+    policy_target: $.output.content
     policy_target_kind: assistant_output
     annotations:
       phi_scan:
-        from: $.output.value
+        from: $target
     policy:
       id: medical_records_assistant_guardrails
       query: data.agent_control_specification.medical_records_assistant_guardrails.output_verdict

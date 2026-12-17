@@ -6,6 +6,7 @@ use crate::dispatchers::{
     host_env,
     resolve::failed,
 };
+use crate::limits::remaining_timeout;
 use crate::{AnnotatorInvocation, JsonValue, RuntimeError};
 use serde_json::json;
 use sha2::Digest;
@@ -13,7 +14,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     io::{self, Read},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// An authorization header to attach to an annotator HTTP request.
@@ -44,10 +45,10 @@ type HttpResponse = ureq::http::Response<ureq::Body>;
 /// the manifest never named and accept that origin's body as the
 /// annotation. A 3xx now comes back as a response and the caller
 /// rejects it: annotator credentials go to the configured URL only.
-fn http_agent(timeout_ms: u64) -> ureq::Agent {
+fn http_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_millis(timeout_ms)))
+            .timeout_global(Some(timeout))
             .http_status_as_error(false)
             .max_redirects(0)
             .build(),
@@ -90,8 +91,16 @@ pub fn post_json(
     payload: JsonValue,
     authorization: Option<Authorization>,
     timeout_ms: u64,
+    deadline: Option<Instant>,
 ) -> Result<JsonValue, RuntimeError> {
-    let agent = http_agent(timeout_ms);
+    let payload = payload.to_string();
+    let timeout = remaining_timeout(Duration::from_millis(timeout_ms), deadline);
+    if timeout.is_zero() {
+        return Err(RuntimeError::AnnotationTimeout(
+            "annotation deadline elapsed before HTTP dispatch".into(),
+        ));
+    }
+    let agent = http_agent(timeout);
     let mut request = agent
         .post(url)
         .header(HEADER_CONTENT_TYPE, CONTENT_TYPE_JSON)
@@ -105,7 +114,7 @@ pub fn post_json(
     // wire shape identical for endpoints that do not support chunked
     // requests.
     let response = request
-        .send(payload.to_string())
+        .send(payload)
         .map_err(|error| transport_error(annotator_name, error))?;
     let status = response.status().as_u16();
     // 3xx included: the agent does not follow redirects, so one is a
@@ -180,11 +189,19 @@ pub fn read_response_body(response: HttpResponse) -> Result<String, String> {
     Ok(body)
 }
 
-pub fn send_transport_request(request: TransportRequest) -> Result<TransportResponse, String> {
+pub fn send_transport_request(
+    request: TransportRequest,
+    deadline: Option<Instant>,
+) -> Result<TransportResponse, String> {
     if request.method != "POST" {
         return Err(format!("unsupported HTTP method '{}'", request.method));
     }
-    let agent = http_agent(request.timeout_ms);
+    let body = request.body.to_string();
+    let timeout = remaining_timeout(Duration::from_millis(request.timeout_ms), deadline);
+    if timeout.is_zero() {
+        return Err("annotation deadline elapsed before HTTP dispatch".into());
+    }
+    let agent = http_agent(timeout);
     let mut outbound = agent.post(&request.url);
     for (name, value) in &request.headers {
         outbound = outbound.header(name.as_str(), value.as_str());
@@ -193,7 +210,7 @@ pub fn send_transport_request(request: TransportRequest) -> Result<TransportResp
     // that surfaced status errors as a `TransportResponse`. The body is
     // serialized eagerly so the request stays content-length framed (ureq 3's
     // `send_json` would switch to chunked transfer encoding).
-    match outbound.send(request.body.to_string()) {
+    match outbound.send(body) {
         Ok(response) => Ok(TransportResponse {
             status: response.status().as_u16(),
             body: read_response_body(response)?,
@@ -406,6 +423,7 @@ mod tests {
             json!({"input": "my SSN is 123-45-6789"}),
             None,
             5_000,
+            None,
         )
         .unwrap_err();
         request.join().unwrap();
@@ -457,6 +475,7 @@ mod tests {
                 value: "probe-secret-value".to_string(),
             }),
             5_000,
+            None,
         )
         .unwrap_err();
         let first_request = request.join().unwrap();
@@ -488,6 +507,7 @@ mod tests {
                 .header("api-key", "probe-secret-value")
                 .json(json!({"input": "hello"}))
                 .timeout_ms(5_000),
+            None,
         )
         .unwrap();
         request.join().unwrap();

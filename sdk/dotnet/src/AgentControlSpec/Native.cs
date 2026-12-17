@@ -34,10 +34,7 @@ internal static partial class Native
     private static partial void acs_interceptor_set_name(IntPtr handle, string name, out IntPtr errOut);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial IntPtr acs_intercept(IntPtr handle, string contextJson, out IntPtr errOut);
-
-    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial IntPtr acs_intercept_with_target(IntPtr handle, string contextJson, out IntPtr errOut);
+    private static partial IntPtr acs_intercept_v08(IntPtr handle, string contextJson, out IntPtr errOut);
 
     [LibraryImport(Lib)]
     private static partial IntPtr acs_interceptor_name(IntPtr handle, out IntPtr errOut);
@@ -59,11 +56,7 @@ internal static partial class Native
         string manifestYaml, string? bundlesJson, out IntPtr errOut);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial IntPtr acs_policy_evaluate(
-        IntPtr handle, string point, string contextJson, out IntPtr errOut);
-
-    [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial IntPtr acs_policy_evaluate_with_target(
+    private static partial IntPtr acs_policy_evaluate_v08(
         IntPtr handle, string point, string contextJson, out IntPtr errOut);
 
     [LibraryImport(Lib)]
@@ -166,7 +159,7 @@ internal static partial class Native
         try
         {
             handle.DangerousAddRef(ref added);
-            var verdict = acs_intercept_with_target(handle.DangerousGetHandle(), contextJson, out var err);
+            var verdict = acs_intercept_v08(handle.DangerousGetHandle(), contextJson, out var err);
             ThrowIfError(err);
             return TakeString(verdict);
         }
@@ -339,7 +332,7 @@ internal static partial class Native
         try
         {
             handle.DangerousAddRef(ref added);
-            var verdict = acs_policy_evaluate_with_target(
+            var verdict = acs_policy_evaluate_v08(
                 handle.DangerousGetHandle(), point, contextJson, out var err);
             ThrowIfError(err);
             return TakeString(verdict);
@@ -389,8 +382,8 @@ internal static partial class Native
         StreamSessionHandle handle, string task, string sourceType, uint start, uint end, string outcome, out IntPtr errOut);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial int acs_stream_session_record_verdict(
-        StreamSessionHandle handle, string task, string sourceType, uint start, uint end, string verdictJson, out IntPtr errOut);
+    private static partial int acs_stream_session_record_verdict_v08(
+        StreamSessionHandle handle, string task, string sourceType, uint start, uint end, string? verdictJson, out IntPtr errOut);
 
     [LibraryImport(Lib, StringMarshalling = StringMarshalling.Utf8)]
     private static partial long acs_stream_session_advance(StreamSessionHandle handle, string track, out IntPtr errOut);
@@ -465,9 +458,9 @@ internal static partial class Native
     }
 
     internal static void StreamRecordVerdict(
-        StreamSessionHandle handle, string task, string sourceType, uint start, uint end, string verdictJson)
+        StreamSessionHandle handle, string task, string sourceType, uint start, uint end, string? verdictJson)
     {
-        if (acs_stream_session_record_verdict(
+        if (acs_stream_session_record_verdict_v08(
                 handle, task, sourceType, start, end, verdictJson, out var err) != 0)
         {
             ThrowIfError(err);

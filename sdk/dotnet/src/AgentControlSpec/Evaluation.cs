@@ -94,7 +94,7 @@ internal sealed class Evaluation
         }
 
         var wire = await RunNativeInterceptAsync(engineJson, ct).ConfigureAwait(false);
-        return AcsVerdictAdapter.ToTypedResponse<TResponse>(point, wireRequest, wire);
+        return AcsVerdictAdapter.ToTypedResponse<TResponse>(wire);
     }
 
     /// <exception cref="ArgumentNullException"><paramref name="call"/> is null.</exception>
@@ -116,7 +116,7 @@ internal sealed class Evaluation
         }
 
         var wire = await RunNativeInterceptAsync(engineJson, ct).ConfigureAwait(false);
-        return AcsVerdictAdapter.ToWireResponse(call.Point, call.Request, wire);
+        return AcsVerdictAdapter.ToWireResponse(call.Point, wire);
     }
 
     private async Task<string> RunNativeInterceptAsync(string engineJson, CancellationToken ct)

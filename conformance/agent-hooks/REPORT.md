@@ -9,12 +9,12 @@ The AGENT-HOOKS-0.1 section 13.3 tuple for this run.
 | Field | Value |
 | --- | --- |
 | Framework | `agent-control-spec` (host adapter `agent-control-spec-reference-host`) |
-| Adapter version | `0.4.0-beta.1` |
+| Adapter version | `0.4.0-beta.2` |
 | Spec | `agent-hooks/0.1` |
 | Capabilities | `model_calls`, `tool_calls`, `int64_json` |
 | Profiles | `parallel/strictest`, `parallel/unanimous`, `sequential/first_deny`, `sequential/run_all` (every knob value each profile consults) |
 | Identity provider | `jcs-sha256`, content-derived (a pure function of the projected context); the `identity_provider` vectors also run the vector-scoped `null` provider |
-| SDK | `rust@0.1.0-beta.2` |
+| SDK | `rust@0.8.0-beta.1` |
 | Posture | `tool_seam_host_error: continue` (the default) |
 | Buffered output | `true`; `incremental_output` is not declared, so the `streaming/incremental` vectors are skipped |
 | Kit | agent-hooks `v0.1.0-beta.2` (commit `064173e31b02be4cdea1342dc16d739e451846bb`), 73 vectors vendored per `PROVENANCE.md` |

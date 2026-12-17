@@ -25,10 +25,9 @@ verdict := agent_shutdown_verdict if { input.intervention_point == "agent_shutdo
 
 input_verdict := {
     "decision": "deny",
-    "reason": "deny",
+    "reason": "input_blocked",
     "message": ""
 } if {
-    input.intervention_point == "input"
     input.intervention_point == "input"
     input.annotations.input_risk == "prompt_injection"
 }
@@ -38,43 +37,29 @@ post_model_call_verdict := {
     "reason": "phi_redacted",
     "message": "",
     "transform": {
-        "path": "$target.value",
+        "path": "$target",
         "value": "[REDACTED PHI]"
     }
 } if {
-    input.intervention_point == "post_model_call"
     input.intervention_point == "post_model_call"
     input.annotations.phi_scan == "phi_present"
 }
 
 pre_tool_call_verdict := {
     "decision": "deny",
-    "reason": "deny",
+    "reason": "tool_not_authorized",
     "message": ""
 } if {
     input.intervention_point == "pre_tool_call"
-    input.intervention_point == "pre_tool_call"
-    input.tool.name == "fetch_record"
     input.annotations.access_scope == "unauthorized"
 }
 else := {
     "decision": "escalate",
-    "reason": "escalate",
+    "reason": "demo_approval_required",
     "message": ""
 } if {
     input.intervention_point == "pre_tool_call"
-    input.intervention_point == "pre_tool_call"
-    input.tool.name == "fetch_record"
-    input.annotations.access_scope == "sensitive_record"
-}
-else := {
-    "decision": "escalate",
-    "reason": "escalate",
-    "message": ""
-} if {
-    input.intervention_point == "pre_tool_call"
-    input.intervention_point == "pre_tool_call"
-    input.tool.name == "export_data"
+    input.annotations.access_scope == "approval_required"
 }
 
 post_tool_call_verdict := {
@@ -82,11 +67,10 @@ post_tool_call_verdict := {
     "reason": "phi_redacted",
     "message": "",
     "transform": {
-        "path": "$target.value",
+        "path": "$target",
         "value": "[REDACTED PHI]"
     }
 } if {
-    input.intervention_point == "post_tool_call"
     input.intervention_point == "post_tool_call"
     input.annotations.phi_scan == "phi_present"
 }
@@ -96,11 +80,10 @@ output_verdict := {
     "reason": "phi_redacted",
     "message": "",
     "transform": {
-        "path": "$target.value",
+        "path": "$target",
         "value": "[REDACTED PHI]"
     }
 } if {
-    input.intervention_point == "output"
     input.intervention_point == "output"
     input.annotations.phi_scan == "phi_present"
 }
