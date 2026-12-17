@@ -78,6 +78,48 @@ public sealed class AgentHooksV08Tests : IDisposable
     }
 
     [Fact]
+    public async Task InexactNumbersDenyInEmitterAndDirectEvaluation()
+    {
+        var manifest = WriteManifest("inexact-number.yaml", """
+            agent_control_specification_version: "0.4.0-alpha.1"
+            policies:
+              guard:
+                type: test
+                verdict: {decision: allow}
+            intervention_points:
+              pre_tool_call:
+                policy_target: "$.tool_call.args"
+                policy:
+                  id: guard
+            """);
+
+        using var acs = AcsInterceptor.FromPath(manifest);
+        var emitter = HookEmitter.CreateBuilder()
+            .WithMode(EnforcementMode.Enforce)
+            .Use(acs, new BindingOptions { Name = "acs" })
+            .Build();
+        using var policy = AcsPolicy.Activate(manifest);
+        var request = new PreToolCallRequest
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            ToolCall = new ToolCall
+            {
+                Id = "tc-1", Name = "read",
+                Args = JsonNode.Parse("""{"value":1.0000000000000000001}""")!.AsObject(),
+            },
+        };
+
+        var emitted = await emitter.EmitAsync(request);
+        Assert.False(emitted.Proceeds);
+        Assert.Equal(VerdictDecision.Deny, emitted.Verdict.Decision);
+        Assert.Equal("runtime_error:request_invalid", emitted.Verdict.Reason);
+
+        var evaluated = policy.Evaluate(request);
+        Assert.Equal(VerdictDecision.Deny, evaluated.Decision);
+        Assert.Equal("runtime_error:request_invalid", evaluated.Reason);
+    }
+
+    [Fact]
     public async Task TransformAtForbiddenPointFailsClosed()
     {
         var manifest = WriteManifest("startup-transform.yaml", """

@@ -56,13 +56,22 @@ cat >"$WORK/NuGet.config" <<XML
     <add key="local" value="$FEED" />
     <add key="nuget.org" value="https://api.nuget.org/v3/index.json" protocolVersion="3" />
   </packageSources>
+  <packageSourceMapping>
+    <packageSource key="local">
+      <package pattern="ResponsibleAI.AgentControlSpec" />
+    </packageSource>
+    <packageSource key="nuget.org">
+      <package pattern="*" />
+    </packageSource>
+  </packageSourceMapping>
 </configuration>
 XML
 
-dotnet new console -o "$WORK/app" >/dev/null
+dotnet new console --no-restore -o "$WORK/app" >/dev/null
 cat >"$WORK/app/Program.cs" <<'CS'
 using AgentControlSpec;
 using ResponsibleAI.AgentHooks;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 // A plain entry point: proves the native library resolved at all.
@@ -72,7 +81,27 @@ if (versions.Count == 0)
     throw new InvalidOperationException("no supported manifest versions");
 }
 
-// Older native builds expose manifest and streaming APIs but lack selector-aware evaluation.
+var native = NativeLibrary.Load("agent_control_spec_ffi", typeof(AcsManifest).Assembly, null);
+try
+{
+    foreach (var symbol in new[]
+    {
+        "acs_intercept", "acs_intercept_with_target",
+        "acs_policy_evaluate", "acs_policy_evaluate_with_target",
+        "acs_stream_session_record_verdict",
+    })
+    {
+        if (NativeLibrary.TryGetExport(native, symbol, out _))
+        {
+            throw new InvalidOperationException($"the packaged library exports legacy entry point {symbol}");
+        }
+    }
+}
+finally
+{
+    NativeLibrary.Free(native);
+}
+
 const string palette = """
     agent_control_specification_version: "0.4.0-alpha.1"
     policies:
@@ -90,7 +119,8 @@ var request = new AgentOutputRequest {
     Output = new AgentOutput { Content = JsonSerializer.SerializeToElement(new { label = "blue" }) }
 };
 var response = HookSerializer.Serialize(await hook.OnOutputAsync(request));
-var transform = policy.Evaluate(request).Raw.GetProperty("transform");
+var verdict = policy.Evaluate(request);
+var transform = verdict.Raw.GetProperty("transform");
 if ((string?)response["verdict"]?["transform"]?["output"]?["content"]?["label"] != "navy" ||
     transform.GetProperty("output").GetProperty("content").GetProperty("label").GetString() != "navy")
 {
@@ -99,33 +129,82 @@ if ((string?)response["verdict"]?["transform"]?["output"]?["content"]?["label"] 
 
 // The streaming session: proves the engine was built with the feature
 // its consumers cannot enable for themselves.
+using var streamPolicy = AcsPolicy.ActivateFromMemory("""
+    agent_control_specification_version: "0.4.0-alpha.1"
+    policies:
+      rewrite: {type: rego, query: data.stream.verdict}
+    intervention_points:
+      post_model_call: {policy_target: "$.response.content", policy: {id: rewrite}}
+    """, new Dictionary<string, RegoBundle>
+{
+    ["rewrite"] = new RegoBundle
+    {
+        Modules = new Dictionary<string, string>
+        {
+            ["stream.rego"] = """
+                package stream
+                default verdict := {"decision": "deny"}
+                verdict := {"decision": "transform", "transform": {"path": "$target", "value": "navy"}} if {
+                    input.policy_target.value == "hello"
+                }
+                verdict := {"decision": "allow"} if input.policy_target.value == "navy"
+                """,
+        },
+    },
+});
+PostModelCallRequest ModelRequest(JsonElement content) => new()
+{
+    Timestamp = DateTimeOffset.UnixEpoch,
+    Model = new ModelInfo { Id = "demo" },
+    Response = new ModelResponse
+    {
+        Content = content,
+        ToolCalls = [],
+        FinishReason = "stop",
+    },
+};
+var streamVerdict = streamPolicy.Evaluate(ModelRequest(JsonSerializer.SerializeToElement("hello")));
 using var session = new StreamSession(SafetyLevel.Blocking, responseTasks: ["pii"]);
 if (session.ObserveText(StreamSourceType.ModelGenerated, "hello") != 5)
 {
     throw new InvalidOperationException("observe_text did not count five runes");
 }
 
-session.RecordOutcome("pii", StreamSourceType.ModelGenerated, 0, 5, SegmentOutcome.Cleared);
-if (session.Advance(StreamTrack.Response) != 5 || session.SafeOffset(StreamTrack.Response) != 5)
+session.RecordVerdict("pii", StreamSourceType.ModelGenerated, 0, 5, streamVerdict);
+if (session.SafeOffset(StreamTrack.Response) is not null || session.Finish().Reason.Kind != "rewritten")
 {
-    throw new InvalidOperationException("a cleared span did not release");
+    throw new InvalidOperationException("the 0.8 rewrite did not end the stream without releasing the original text");
 }
 
-if (!session.Finish().IsClean)
+var replacement = streamVerdict.Raw.GetProperty("transform").GetProperty("response").GetProperty("content");
+if (streamPolicy.Evaluate(ModelRequest(replacement)).Decision != VerdictDecision.Allow)
 {
-    throw new InvalidOperationException("a clean stream did not settle clean");
+    throw new InvalidOperationException("the whole replacement was not cleared by the policy");
 }
 
-if (session.SafeOffset(StreamTrack.Response) is not null)
+using var wrongPoint = new StreamSession(SafetyLevel.Blocking, responseTasks: ["pii"]);
+wrongPoint.ObserveText(StreamSourceType.ModelGenerated, "hello");
+try
 {
-    throw new InvalidOperationException("a settled session still offered a safe offset");
+    wrongPoint.RecordVerdict("pii", StreamSourceType.ModelGenerated, 0, 5, verdict);
+    throw new InvalidOperationException("an output transform was accepted for a post-model span");
+}
+catch (AgentControlSpecNativeException)
+{
+    if (wrongPoint.SafeOffset(StreamTrack.Response) is not null ||
+        wrongPoint.Finish().Reason.Reason != "host_error:verdict_invalid")
+    {
+        throw new InvalidOperationException("the wrong-point verdict did not settle the stream");
+    }
 }
 
-Console.WriteLine("package verified: non-streaming and streaming both reachable");
+Console.WriteLine("package verified: 0.8 evaluation and streaming work without legacy exports");
 CS
 
 (
   cd "$WORK/app"
-  dotnet add package ResponsibleAI.AgentControlSpec --version "$VERSION" >/dev/null
+  # Never prove a different build that happens to be cached at this version.
+  export NUGET_PACKAGES="$WORK/packages"
+  dotnet add package ResponsibleAI.AgentControlSpec --version "[$VERSION]"
   dotnet run --nologo
 )

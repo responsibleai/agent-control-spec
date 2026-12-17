@@ -1126,6 +1126,34 @@ impl StreamSession {
         self.record_outcome(task, span, outcome)
     }
 
+    /// Validate and record an Agent Hooks 0.8 verdict object for the span's
+    /// intervention point. A missing or malformed verdict settles the session
+    /// with [`StreamError::VerdictInvalid`] and cannot advance a watermark.
+    /// The host must correlate the verdict with the original evaluated text.
+    pub fn record_verdict_v08(
+        &mut self,
+        task: &str,
+        span: &StreamSpan,
+        verdict_json: Option<&str>,
+    ) -> Result<(), StreamError> {
+        if self.ended.is_some() {
+            return Err(StreamError::SessionClosed);
+        }
+        use agent_hooks::v08::{Decision, InterceptionPoint};
+        let point = match span.source_type {
+            StreamSourceType::UserRequest => InterceptionPoint::Input,
+            StreamSourceType::ModelGenerated => InterceptionPoint::PostModelCall,
+        };
+        let outcome =
+            match verdict_json.and_then(|raw| crate::wire::stream_verdict_decision(point, raw)) {
+                Some(Decision::Allow) => SegmentOutcome::Cleared,
+                Some(Decision::Deny) => SegmentOutcome::Denied,
+                Some(Decision::Transform) => SegmentOutcome::Transformed,
+                _ => return Err(self.fail(StreamError::VerdictInvalid)),
+            };
+        self.record_outcome(task, span, outcome)
+    }
+
     /// Recompute the watermark for `track` and return it when it advanced.
     pub fn advance(&mut self, track: StreamTrack) -> Option<u32> {
         if self.ended.is_some() {

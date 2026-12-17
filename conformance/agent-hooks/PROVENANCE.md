@@ -7,9 +7,10 @@ Kit corpus, vendored verbatim from agent-hooks `0.1.0-beta.2`
 against this repository's reference host and is the source of the
 conformance report in `conformance/agent-hooks/REPORT.md`.
 
-The corpus tracks the Agent Hooks 0.1 wire contract, not the version of the
-[Agent Hooks Rust SDK used by the engine](../../engine/Cargo.toml). The
-conformance report records the SDK version used to run these vectors.
+These vectors test the native engine's Agent Hooks 0.1 wire contract.
+The [Agent Hooks Rust SDK](../../engine/Cargo.toml) can change versions
+without changing that contract. The [conformance report](REPORT.md) lists
+the wire spec, resolved Rust SDK version, and vendored kit separately.
 
 Source of the current copy:
 
@@ -24,13 +25,16 @@ The digest is computed from inside `vectors/` with:
 LC_ALL=C sha256sum AH-CTK-*.json | LC_ALL=C sort | sha256sum
 ```
 
-When refreshing the corpus, copy `conformance/vectors/AH-CTK-*.json` from
-the agent-hooks release for the wire contract being tested. Update the version,
-tag, commit, file count and digest above. Re-run the conformance suite after
-changing either the vectors or the SDK dependency:
+Refresh the corpus only when intentionally adopting a new snapshot of the
+0.1 kit. Copy the `AH-CTK-*.json` files from the chosen upstream tag's
+`conformance/0.1/vectors/` directory (`conformance/vectors/` for the tag
+above). Update the source version, tag, commit, file count, and digest.
+An SDK-only bump leaves this provenance unchanged. Re-run the conformance
+suite when either the vectors or the SDK dependency change:
 
 ```sh
 cargo test -p agent-control-spec --test agent_hooks_conformance
 ```
 
-The test rewrites `REPORT.md`; commit the regenerated file.
+The suite verifies the file count and digest and rewrites `REPORT.md` using
+the SDK version from `Cargo.lock`. Commit the regenerated report.

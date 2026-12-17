@@ -38,8 +38,8 @@ release checkout.
    and `scripts/release-notes.py ".NET SDK <version>"`, then runs `dotnet-native`
    (including Windows CFG verification via `.cargo/config.toml`), `dotnet`
    (including packed `.nupkg` CFG verification against the staged DLL and
-   isolated `dotnet_package.sh` verification of the packed dependency bounds
-   and consumer runtime), and creates the GitHub Release
+   isolated `dotnet_package.sh` verification of the packed 0.8-only native
+   API, dependency bounds, and consumer runtime), and creates the GitHub Release
    (`--latest=false`) with `sbom-dotnet.spdx.json` attached.
 
    **Engine and security fixes:** NuGet embeds `agent_control_spec_ffi` built

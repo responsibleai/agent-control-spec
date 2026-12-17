@@ -1,22 +1,88 @@
 // Copyright (c) Microsoft. All rights reserved.
 
-use agent_control_spec::{EvaluationResult, PathSegment};
+use crate::{EvaluationResult, PathSegment};
 use agent_hooks::v08::{self, ValidateWire};
 use serde_json::value::{to_raw_value, RawValue};
 use std::collections::BTreeMap;
 
-pub(super) fn serialize_response(
+/// Encodes an engine evaluation as a point-specific Agent Hooks 0.8 response.
+/// Transforms replace the whole writable member; invalid projections deny.
+pub fn serialize_hook_response(
     point: v08::InterceptionPoint,
     result: EvaluationResult,
     context: &str,
 ) -> Result<String, v08::WireJsonError> {
     match project_response(point, result, context) {
         Ok(response) => Ok(response),
-        // All 0.8 points share the same final-deny shape.
-        Err(detail) => v08::AgentStartupHookResponse::deny("runtime_error:policy_output_invalid")
-            .with_message(detail)
-            .to_wire_json(),
+        Err(detail) => deny_hook_response("runtime_error:policy_output_invalid", detail),
     }
+}
+
+/// Encodes an Agent Hooks 0.8 deny for a request rejected before policy evaluation.
+pub fn serialize_invalid_hook_request(detail: &'static str) -> Result<String, v08::WireJsonError> {
+    deny_hook_response("runtime_error:request_invalid", detail)
+}
+
+pub(crate) fn deny_hook_response(
+    reason: &'static str,
+    detail: &'static str,
+) -> Result<String, v08::WireJsonError> {
+    // All 0.8 points share the same final-deny shape.
+    v08::AgentStartupHookResponse::deny(reason)
+        .with_message(detail)
+        .to_wire_json()
+}
+
+#[cfg(feature = "streaming")]
+pub(crate) fn stream_verdict_decision(
+    point: v08::InterceptionPoint,
+    verdict: &str,
+) -> Option<v08::Decision> {
+    let raw = v08::Json::from_raw_str(verdict).ok()?;
+    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.as_raw_str()).ok()?;
+    let decision: v08::Decision = serde_json::from_str(fields.get("decision")?.get()).ok()?;
+    if fields.contains_key("transform") != (decision == v08::Decision::Transform)
+        || (fields.contains_key("approval") && decision != v08::Decision::Deny)
+    {
+        return None;
+    }
+
+    // The stream profile admits a host-authored deny, not a host-authored allow,
+    // transform, or warning. Validate the rest of the verdict unchanged.
+    if decision == v08::Decision::Deny
+        && fields
+            .get("reason")
+            .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+            .is_some_and(|reason| reason.starts_with("host_error:"))
+    {
+        fields.remove("reason");
+    }
+    let response = serde_json::to_string(&BTreeMap::from([("verdict", &fields)])).ok()?;
+    v08::validate_wire_json(point.metadata().response_schema_root, &response).ok()?;
+    if let Some(raw) = fields.get("warnings") {
+        let warnings: Vec<v08::Warning> = serde_json::from_str(raw.get()).ok()?;
+        if warnings.iter().any(|warning| {
+            warning
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("runtime_error:"))
+        }) {
+            return None;
+        }
+    }
+    if let Some(evidence) = fields.get("evidence") {
+        validate_evidence(evidence).ok()?;
+    }
+    Some(decision)
+}
+
+fn validate_evidence(evidence: &RawValue) -> Result<(), &'static str> {
+    let evidence = v08::Json::from_raw_str(evidence.get()).map_err(|err| err.message())?;
+    let canonical = v08::JsonCanonicalizer::canonicalize(&evidence).map_err(|err| err.message())?;
+    if canonical.len() > agent_hooks::EVIDENCE_MAX_BYTES {
+        return Err("evidence exceeds the canonical byte limit");
+    }
+    Ok(())
 }
 
 fn project_response(
@@ -36,14 +102,7 @@ fn project_response(
     let mut fields: BTreeMap<&str, &RawValue> =
         serde_json::from_str(encoded.get()).map_err(|_| "invalid verdict metadata")?;
     if let Some(evidence) = fields.get("evidence") {
-        let evidence = v08::Json::from_raw_str(evidence.get()).map_err(|err| err.message())?;
-        if v08::JsonCanonicalizer::canonicalize(&evidence)
-            .map_err(|err| err.message())?
-            .len()
-            > agent_hooks::EVIDENCE_MAX_BYTES
-        {
-            return Err("evidence exceeds the canonical byte limit");
-        }
+        validate_evidence(evidence)?;
     }
 
     let replacement;
@@ -99,8 +158,8 @@ fn raw_member<'a>(value: &'a RawValue, name: &str) -> Result<&'a RawValue, &'sta
     object.get(name).copied().ok_or("missing transform target")
 }
 
-// Keep untouched payload tokens verbatim, including numbers outside the
-// engine's lossless serde_json::Value domain.
+// Keep untouched payload tokens verbatim, even when their spelling would
+// change on a round trip through the engine's JSON value representation.
 fn replace_at_path(
     current: &RawValue,
     path: &[PathSegment],

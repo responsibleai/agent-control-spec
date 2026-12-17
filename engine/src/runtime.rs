@@ -16,12 +16,26 @@ use serde_json::Map;
 use std::{
     collections::BTreeMap,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 
 pub trait PolicyDispatcher: Send + Sync {
     fn evaluate(&self, invocation: &PreparedPolicyInvocation) -> Result<JsonValue, RuntimeError>;
+
+    /// Run under the caller's absolute deadline where the backend supports it.
+    /// Synchronous implementations can keep `evaluate`; the host retains
+    /// capacity until the call returns, even if it stops waiting first.
+    fn evaluate_with_deadline(
+        &self,
+        invocation: &PreparedPolicyInvocation,
+        _deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.evaluate(invocation)
+    }
 
     /// Do whatever work for `invocation` can be done before a decision is
     /// needed: parse the bundle, compile the policy, cache the result.
@@ -249,6 +263,22 @@ impl Runtime {
         intervention_point: InterceptionPoint,
         snapshot: JsonValue,
     ) -> EvaluationResult {
+        self.evaluate_point_with_budget(intervention_point, snapshot, None, None)
+            .expect("evaluation without a cancellation signal cannot be cancelled")
+    }
+
+    // The emitter owns the deadline. A cancelled evaluation has no result;
+    // an already-admitted dispatcher can still emit its stage telemetry.
+    pub(crate) fn evaluate_point_with_budget(
+        &self,
+        intervention_point: InterceptionPoint,
+        snapshot: JsonValue,
+        cancellation: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Option<EvaluationResult> {
+        if evaluation_stopped(cancellation, deadline) {
+            return None;
+        }
         let request = EvaluationRequest {
             intervention_point,
             snapshot,
@@ -256,13 +286,16 @@ impl Runtime {
         let started_at = Instant::now();
         let policy_id = self.policy_id_for(intervention_point).map(str::to_string);
         let annotators = self.annotators_for(intervention_point);
-        let result = match self.evaluate_inner(request) {
-            Ok(result) => result,
+        let result = match self.evaluate_inner(request, cancellation, deadline) {
+            Ok(result) => result?,
             Err(failure) => EvaluationResult {
                 verdict: runtime_error_verdict(&failure.error),
                 policy_input: failure.policy_input,
             },
         };
+        if evaluation_stopped(cancellation, deadline) {
+            return None;
+        }
         let duration_ms = started_at.elapsed().as_secs_f64() * 1000.0;
         self.emit_decision_event(
             intervention_point,
@@ -287,13 +320,15 @@ impl Runtime {
                     .with_optional_action_identity(None),
             );
         }
-        result
+        Some(result)
     }
 
     fn evaluate_inner(
         &self,
         request: EvaluationRequest,
-    ) -> Result<EvaluationResult, EvaluationFailure> {
+        cancellation: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<EvaluationResult>, EvaluationFailure> {
         let point_config = self
             .manifest
             .intervention_points
@@ -336,16 +371,21 @@ impl Runtime {
         self.limits
             .validate_policy_input(&preliminary_policy_input)?;
 
-        let annotations = self
+        let Some(annotations) = self
             .collect_annotations(
                 request.intervention_point,
                 point_config,
                 &preliminary_policy_input,
+                cancellation,
+                deadline,
             )
             .map_err(|error| EvaluationFailure {
                 error,
                 policy_input: Some(preliminary_policy_input.clone()),
-            })?;
+            })?
+        else {
+            return Ok(None);
+        };
 
         let final_policy_input = build_policy_input(
             request.intervention_point,
@@ -380,35 +420,40 @@ impl Runtime {
             })?;
 
         let policy_start = Instant::now();
-        let policy_output = catch_unwind(AssertUnwindSafe(|| self.policy.evaluate(&invocation)))
-            .map_err(|payload| {
-                RuntimeError::PolicyInvocationFailed(format!(
-                    "policy dispatcher panicked: {}",
-                    panic_detail(payload.as_ref())
-                ))
-            })
-            .and_then(|result| {
-                result.map_err(|err| RuntimeError::PolicyInvocationFailed(err.to_string()))
-            })
-            .map_err(|error| {
-                self.emit_policy_external_event(
-                    request.intervention_point,
-                    &policy.id,
-                    policy_config,
-                    Some(error.reason()),
-                    policy_start.elapsed().as_secs_f64() * 1000.0,
-                );
-                self.emit_policy_failed(
-                    request.intervention_point,
-                    &policy.id,
-                    policy_config,
-                    &error,
-                );
-                EvaluationFailure {
-                    error,
-                    policy_input: Some(final_policy_input.clone()),
-                }
-            })?;
+        if evaluation_stopped(cancellation, deadline) {
+            return Ok(None);
+        }
+        let policy_output = catch_unwind(AssertUnwindSafe(|| {
+            self.policy.evaluate_with_deadline(&invocation, deadline)
+        }))
+        .map_err(|payload| {
+            RuntimeError::PolicyInvocationFailed(format!(
+                "policy dispatcher panicked: {}",
+                panic_detail(payload.as_ref())
+            ))
+        })
+        .and_then(|result| {
+            result.map_err(|err| RuntimeError::PolicyInvocationFailed(err.to_string()))
+        })
+        .map_err(|error| {
+            self.emit_policy_external_event(
+                request.intervention_point,
+                &policy.id,
+                policy_config,
+                Some(error.reason()),
+                policy_start.elapsed().as_secs_f64() * 1000.0,
+            );
+            self.emit_policy_failed(
+                request.intervention_point,
+                &policy.id,
+                policy_config,
+                &error,
+            );
+            EvaluationFailure {
+                error,
+                policy_input: Some(final_policy_input.clone()),
+            }
+        })?;
         self.emit_policy_external_event(
             request.intervention_point,
             &policy.id,
@@ -449,10 +494,10 @@ impl Runtime {
         // and identity computation are host obligations under
         // AGENT-HOOKS-0.1 (§6, §8, §9, §10); the engine returns the
         // verdict and the policy input it evaluated.
-        Ok(EvaluationResult {
+        Ok(Some(EvaluationResult {
             verdict,
             policy_input: Some(final_policy_input),
-        })
+        }))
     }
 
     fn collect_annotations(
@@ -460,7 +505,9 @@ impl Runtime {
         intervention_point: InterceptionPoint,
         point_config: &crate::manifest::InterventionPointConfig,
         preliminary_policy_input: &JsonValue,
-    ) -> Result<JsonValue, RuntimeError> {
+        cancellation: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> Result<Option<JsonValue>, RuntimeError> {
         if point_config.annotations.len() > self.limits.max_annotators_per_point {
             return Err(RuntimeError::ResourceLimitExceeded(format!(
                 "intervention point {} invokes {} annotators, limit {}",
@@ -566,9 +613,16 @@ impl Runtime {
             }
 
             let dispatch_start = Instant::now();
+            if evaluation_stopped(cancellation, deadline) {
+                return Ok(None);
+            }
             let output = catch_unwind(AssertUnwindSafe(|| {
-                self.annotations
-                    .dispatch(annotator_name, &annotator, dispatch_input)
+                self.annotations.dispatch_with_deadline(
+                    annotator_name,
+                    &annotator,
+                    dispatch_input,
+                    deadline,
+                )
             }))
             .map_err(|payload| {
                 RuntimeError::AnnotationFailed(format!(
@@ -600,7 +654,7 @@ impl Runtime {
             );
             annotations_map.insert(annotator_name.clone(), output);
         }
-        Ok(JsonValue::Object(annotations_map))
+        Ok(Some(JsonValue::Object(annotations_map)))
     }
 
     // Callers pass the evidence and identity fields explicitly; the flat
@@ -832,6 +886,11 @@ fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
 pub struct EvaluationRequest {
     pub intervention_point: InterceptionPoint,
     pub snapshot: JsonValue,
+}
+
+fn evaluation_stopped(signal: Option<&AtomicBool>, deadline: Option<Instant>) -> bool {
+    signal.is_some_and(|signal| signal.load(Ordering::Acquire))
+        || deadline.is_some_and(|end| Instant::now() >= end)
 }
 
 /// Result of evaluating a single intervention point.

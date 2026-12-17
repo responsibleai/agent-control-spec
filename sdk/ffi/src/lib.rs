@@ -15,11 +15,9 @@
 //
 // Evaluation failures do NOT surface here as errors: the runtime
 // normalizes them into fail-closed `deny` verdicts with
-// `runtime_error:*` reasons, so `acs_intercept` returns a verdict for
+// `runtime_error:*` reasons, so `acs_intercept_v08` returns a verdict for
 // every schema-valid context. Errors on that path are boundary
 // problems only (bad UTF-8, non-object context, poisoned handle).
-
-mod hooks_v08;
 
 use agent_control_spec::annotation::{AnnotatorDispatcher, AnnotatorInvocation};
 use agent_control_spec::dispatchers::{
@@ -34,8 +32,8 @@ use agent_control_spec::stream_session::{
 use agent_control_spec::telemetry::{NoopTelemetrySink, TelemetryEvent, TelemetrySink};
 use agent_control_spec::wire;
 use agent_control_spec::{
-    ActivatedPolicy, EvaluationResult, InMemoryRegoBundle, InterceptionPoint, JsonPath, Limits,
-    Manifest, PathRoot, PathSegment, Runtime, RuntimeError, Verdict, SUPPORTED_VERSIONS,
+    ActivatedPolicy, EvaluationResult, InMemoryRegoBundle, InterceptionPoint, Limits, Manifest,
+    Runtime, RuntimeError, SUPPORTED_VERSIONS,
 };
 use agent_hooks::v08;
 use serde_json::Value;
@@ -466,69 +464,38 @@ pub unsafe extern "C" fn acs_interceptor_set_name(
     }
 }
 
-fn snapshot_target(input: &Value) -> Option<JsonPath> {
-    let selector = input.get("policy_target")?.get("path")?.as_str()?;
-    let path = JsonPath::parse_with_snapshot_alias(selector).ok()?;
-    (path.root() == PathRoot::Snap).then_some(path)
-}
-
-fn target_segments(input: &Value) -> Option<Vec<Value>> {
-    Some(
-        snapshot_target(input)?
-            .segments()
-            .iter()
-            .map(|segment| match segment {
-                PathSegment::Field(name) => Value::String(name.clone()),
-                PathSegment::Index(index) => Value::from(*index),
-            })
-            .collect(),
-    )
-}
-
-fn serialize_evaluation(result: EvaluationResult, with_target: bool) -> serde_json::Result<String> {
-    if !with_target || result.verdict.transform.is_none() {
-        return serde_json::to_string(&result.verdict);
-    }
-    // Export only the selector from this evaluation, never the input or snapshot.
-    let mut verdict = serde_json::to_value(&result.verdict)?;
-    verdict["policy_target_segments"] =
-        serde_json::to_value(result.policy_input.as_ref().and_then(target_segments))?;
-    serde_json::to_string(&verdict)
-}
-
-enum EvaluationFormat {
-    Legacy,
-    LegacyWithTarget,
-    HookV08,
-}
-
-fn write_evaluation(
-    format: EvaluationFormat,
+fn write_hook_response(
     point: Option<&str>,
     context: &str,
-    evaluate: impl FnOnce() -> EvaluationResult,
+    evaluate: impl FnOnce(Value) -> EvaluationResult,
     err_out: *mut *mut c_char,
 ) -> *mut c_char {
-    let response = match format {
-        EvaluationFormat::HookV08 => {
-            let Some(point) = point.and_then(v08::InterceptionPoint::from_wire) else {
+    let request = match v08::Json::from_raw_str(context) {
+        Ok(request) => request,
+        Err(e) => {
+            set_err(err_out, format!("invalid context_json: {e}"));
+            return std::ptr::null_mut();
+        }
+    };
+    if !request.as_raw_str().starts_with('{') {
+        set_err(err_out, "context_json must be a JSON object".into());
+        return std::ptr::null_mut();
+    }
+    let response = match request.to_value() {
+        Ok(snapshot) => {
+            let Some(point) = point
+                .or_else(|| snapshot.get("interception_point").and_then(Value::as_str))
+                .and_then(v08::InterceptionPoint::from_wire)
+            else {
                 set_err(
                     err_out,
                     "expected an Agent Hooks 0.8 interception point".into(),
                 );
                 return std::ptr::null_mut();
             };
-            if let Err(e) = v08::Json::from_raw_str(context) {
-                set_err(err_out, format!("invalid context_json: {e}"));
-                return std::ptr::null_mut();
-            }
-            hooks_v08::serialize_response(point, evaluate(), context).map_err(|e| e.to_string())
+            wire::serialize_hook_response(point, evaluate(snapshot), request.as_raw_str())
         }
-        format => serialize_evaluation(
-            evaluate(),
-            matches!(format, EvaluationFormat::LegacyWithTarget),
-        )
-        .map_err(|e| e.to_string()),
+        Err(e) => wire::serialize_invalid_hook_request(e.message()),
     };
     match response {
         Ok(json) => to_c_string(json, err_out),
@@ -539,62 +506,20 @@ fn write_evaluation(
     }
 }
 
-/// Evaluate one agent context (a JSON object per AGENT-HOOKS-0.1 §4)
-/// and return the verdict as wire JSON. Evaluation failures return a
-/// fail-closed `deny` verdict, not an error.
-///
-/// # Safety
-/// `handle` must be a live pointer from `acs_interceptor_new`;
-/// `context_json` a valid NUL-terminated string; the returned string is
-/// freed with `acs_free_string`.
-#[no_mangle]
-pub unsafe extern "C" fn acs_intercept(
-    handle: *const AcsInterceptor,
-    context_json: *const c_char,
-    err_out: *mut *mut c_char,
-) -> *mut c_char {
-    intercept_impl(handle, context_json, err_out, EvaluationFormat::Legacy)
-}
-
-/// Like `acs_intercept`, adding `policy_target_segments` (snapshot-relative
-/// fields and indices, or null if unavailable) for transform verdicts.
-///
-/// # Safety
-/// Same as `acs_intercept`.
-#[no_mangle]
-pub unsafe extern "C" fn acs_intercept_with_target(
-    handle: *const AcsInterceptor,
-    context_json: *const c_char,
-    err_out: *mut *mut c_char,
-) -> *mut c_char {
-    intercept_impl(
-        handle,
-        context_json,
-        err_out,
-        EvaluationFormat::LegacyWithTarget,
-    )
-}
-
 /// Evaluate an ACS context snapshot for an Agent Hooks 0.8 point and return
 /// `{ "verdict": ... }` with any whole-target replacement. The snapshot
 /// must name the point; callers own validation of the original hook request.
+/// A snapshot with numbers that cannot be evaluated losslessly returns a
+/// `runtime_error:request_invalid` deny without calling a dispatcher.
 ///
 /// # Safety
-/// Same as `acs_intercept`.
+/// `handle` must be live; `context_json` must be a valid NUL-terminated
+/// string. Free the returned string with `acs_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn acs_intercept_v08(
     handle: *const AcsInterceptor,
     context_json: *const c_char,
     err_out: *mut *mut c_char,
-) -> *mut c_char {
-    intercept_impl(handle, context_json, err_out, EvaluationFormat::HookV08)
-}
-
-unsafe fn intercept_impl(
-    handle: *const AcsInterceptor,
-    context_json: *const c_char,
-    err_out: *mut *mut c_char,
-    format: EvaluationFormat,
 ) -> *mut c_char {
     clear_err(err_out);
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -605,29 +530,17 @@ unsafe fn intercept_impl(
         let Some(raw) = read_utf8(context_json, "context_json", err_out) else {
             return std::ptr::null_mut();
         };
-        let snapshot: Value = match serde_json::from_str(raw) {
-            Ok(v @ Value::Object(_)) => v,
-            Ok(_) => {
-                set_err(err_out, "context_json must be a JSON object".to_string());
-                return std::ptr::null_mut();
-            }
-            Err(e) => {
-                set_err(err_out, format!("context_json does not parse: {e}"));
-                return std::ptr::null_mut();
-            }
-        };
-        write_evaluation(
-            format,
-            snapshot.get("interception_point").and_then(Value::as_str),
+        write_hook_response(
+            None,
             raw,
-            || (*handle).runtime.evaluate(&snapshot),
+            |snapshot| (*handle).runtime.evaluate(&snapshot),
             err_out,
         )
     }));
     match result {
         Ok(ptr) => ptr,
         Err(_) => {
-            set_err(err_out, "internal panic in acs_intercept".to_string());
+            set_err(err_out, "internal panic in acs_intercept_v08".to_string());
             std::ptr::null_mut()
         }
     }
@@ -698,7 +611,7 @@ pub struct AcsActivatedPolicy {
 /// This is the expensive call: it reads the manifest, loads every Rego
 /// module and data document, and compiles the entrypoint each
 /// intervention point queries. Do it once per policy version and keep
-/// the handle; `acs_policy_evaluate` then costs no I/O and no compile.
+/// the handle; `acs_policy_evaluate_v08` then costs no I/O and no compile.
 ///
 /// Compiling is bounded by the eval timeout. A policy too slow to
 /// compile in that window activates anyway, not necessarily fully readied, and
@@ -854,85 +767,22 @@ unsafe fn read_in_memory_bundles(
     }
 }
 
-/// Evaluate one intervention point against an activated policy.
-///
-/// `point` is an agent-hooks intervention point name, such as
-/// `"input"` or `"pre_tool_call"`. `context_json` is the agent context
-/// object. Returns the verdict as JSON, freed with `acs_free_string`.
+/// Evaluate an activated policy and return the selected point's Agent Hooks
+/// 0.8 response. The explicit `point` selects the policy. Numeric admission
+/// is the same as in `acs_intercept_v08`.
 ///
 /// A policy that does not bind `point` is a fail-closed deny carrying
-/// reason `runtime_error:intervention_point_unknown`, not a successful
-/// call and not a boundary error. Every failure in this runtime reaches
-/// a host as a verdict; none is benign.
+/// reason `runtime_error:intervention_point_unknown`, not a boundary error.
 ///
 /// # Safety
-/// `handle` must be a live pointer from `acs_policy_activate`; `point`
-/// and `context_json` valid NUL-terminated strings.
-#[no_mangle]
-pub unsafe extern "C" fn acs_policy_evaluate(
-    handle: *const AcsActivatedPolicy,
-    point: *const c_char,
-    context_json: *const c_char,
-    err_out: *mut *mut c_char,
-) -> *mut c_char {
-    policy_evaluate_impl(
-        handle,
-        point,
-        context_json,
-        err_out,
-        EvaluationFormat::Legacy,
-    )
-}
-
-/// Like `acs_policy_evaluate`, including the same transform selector as
-/// `acs_intercept_with_target`.
-///
-/// # Safety
-/// Same as `acs_policy_evaluate`.
-#[no_mangle]
-pub unsafe extern "C" fn acs_policy_evaluate_with_target(
-    handle: *const AcsActivatedPolicy,
-    point: *const c_char,
-    context_json: *const c_char,
-    err_out: *mut *mut c_char,
-) -> *mut c_char {
-    policy_evaluate_impl(
-        handle,
-        point,
-        context_json,
-        err_out,
-        EvaluationFormat::LegacyWithTarget,
-    )
-}
-
-/// Evaluate an activated policy and return the selected point's Agent Hooks
-/// 0.8 response. As in `acs_policy_evaluate`, the explicit point selects
-/// the policy.
-///
-/// # Safety
-/// Same as `acs_policy_evaluate`.
+/// `handle` must be live; `point` and `context_json` must be valid
+/// NUL-terminated strings. Free the returned string with `acs_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn acs_policy_evaluate_v08(
     handle: *const AcsActivatedPolicy,
     point: *const c_char,
     context_json: *const c_char,
     err_out: *mut *mut c_char,
-) -> *mut c_char {
-    policy_evaluate_impl(
-        handle,
-        point,
-        context_json,
-        err_out,
-        EvaluationFormat::HookV08,
-    )
-}
-
-unsafe fn policy_evaluate_impl(
-    handle: *const AcsActivatedPolicy,
-    point: *const c_char,
-    context_json: *const c_char,
-    err_out: *mut *mut c_char,
-    format: EvaluationFormat,
 ) -> *mut c_char {
     clear_err(err_out);
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -950,29 +800,20 @@ unsafe fn policy_evaluate_impl(
         let Some(raw) = read_utf8(context_json, "context_json", err_out) else {
             return std::ptr::null_mut();
         };
-        let snapshot: Value = match serde_json::from_str(raw) {
-            Ok(v @ Value::Object(_)) => v,
-            Ok(_) => {
-                set_err(err_out, "context_json must be a JSON object".to_string());
-                return std::ptr::null_mut();
-            }
-            Err(e) => {
-                set_err(err_out, format!("context_json does not parse: {e}"));
-                return std::ptr::null_mut();
-            }
-        };
-        write_evaluation(
-            format,
+        write_hook_response(
             Some(point_raw),
             raw,
-            || (*handle).policy.evaluate(point, snapshot),
+            |snapshot| (*handle).policy.evaluate(point, snapshot),
             err_out,
         )
     }));
     match result {
         Ok(ptr) => ptr,
         Err(_) => {
-            set_err(err_out, "internal panic in acs_policy_evaluate".to_string());
+            set_err(
+                err_out,
+                "internal panic in acs_policy_evaluate_v08".to_string(),
+            );
             std::ptr::null_mut()
         }
     }
@@ -2043,17 +1884,15 @@ pub unsafe extern "C" fn acs_stream_session_record_outcome(
     })
 }
 
-/// Record an Agent Control Specification verdict against the span
-/// `[start, end)` of `source_type`, mapping its decision onto an
-/// outcome. `verdict_json` is a verdict as `acs_policy_evaluate`
-/// returns one, so a host feeds a decision straight back without
-/// translating it. Returns 0, or -1 on failure.
+/// Validate a raw Agent Hooks 0.8 verdict object and record it for the span.
+/// A null or malformed verdict settles the session as `host_error:verdict_invalid`.
+/// Returns 0 on success or -1 on failure. No other wire version is accepted.
 ///
 /// # Safety
-/// `handle` must be live; `task`, `source_type` and `verdict_json`
-/// valid NUL-terminated strings.
+/// `handle` must be live. `task` and `source_type` must be valid NUL-terminated
+/// strings. `verdict_json` must be null or a valid NUL-terminated string.
 #[no_mangle]
-pub unsafe extern "C" fn acs_stream_session_record_verdict(
+pub unsafe extern "C" fn acs_stream_session_record_verdict_v08(
     handle: *mut AcsStreamSession,
     task: *const c_char,
     source_type: *const c_char,
@@ -2064,41 +1903,30 @@ pub unsafe extern "C" fn acs_stream_session_record_verdict(
 ) -> i32 {
     clear_err(err_out);
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let Some(task_name) = read_utf8(task, "task", err_out) else {
+        let Some(task) = read_utf8(task, "task", err_out) else {
             return -1;
         };
-        let Some(source_raw) = read_utf8(source_type, "source_type", err_out) else {
+        let Some(source) = read_utf8(source_type, "source_type", err_out) else {
             return -1;
         };
-        let source = match StreamSourceType::parse(source_raw) {
-            Ok(s) => s,
-            Err(e) => {
-                set_err(err_out, format!("{e}"));
-                return -1;
-            }
+        let span =
+            match StreamSourceType::parse(source).and_then(|s| StreamSpan::new(s, start, end)) {
+                Ok(span) => span,
+                Err(error) => {
+                    set_err(err_out, error.to_string());
+                    return -1;
+                }
+            };
+        let raw = if verdict_json.is_null() {
+            None
+        } else {
+            CStr::from_ptr(verdict_json).to_str().ok()
         };
-        let Some(raw) = read_utf8(verdict_json, "verdict_json", err_out) else {
-            return -1;
-        };
-        let verdict: Verdict = match serde_json::from_str(raw) {
-            Ok(v) => v,
-            Err(e) => {
-                set_err(err_out, format!("verdict_json does not parse: {e}"));
-                return -1;
-            }
-        };
-        let span = match StreamSpan::new(source, start, end) {
-            Ok(s) => s,
-            Err(e) => {
-                set_err(err_out, format!("{e}"));
-                return -1;
-            }
-        };
-        with_session(handle, err_out, -1, |s| {
-            match s.record_verdict(task_name, &span, &verdict) {
+        with_session(handle, err_out, -1, |session| {
+            match session.record_verdict_v08(task, &span, raw) {
                 Ok(()) => 0,
-                Err(e) => {
-                    set_err(err_out, format!("{e}"));
+                Err(error) => {
+                    set_err(err_out, error.to_string());
                     -1
                 }
             }
@@ -2107,7 +1935,7 @@ pub unsafe extern "C" fn acs_stream_session_record_verdict(
     result.unwrap_or_else(|_| {
         set_err(
             err_out,
-            "internal panic in acs_stream_session_record_verdict".to_string(),
+            "internal panic in acs_stream_session_record_verdict_v08".to_string(),
         );
         -1
     })
@@ -2384,7 +2212,7 @@ intervention_points:
     policy:
       id: block
   input:
-    policy_target: "$.input"
+    policy_target: "$.input.content"
     policy:
       id: allow_all
 "#,
@@ -2396,12 +2224,9 @@ intervention_points:
     fn intercept(handle: *const AcsInterceptor, ctx: &str) -> Value {
         let ctx = CString::new(ctx).unwrap();
         let mut err: *mut c_char = std::ptr::null_mut();
-        let out = unsafe { acs_intercept(handle, ctx.as_ptr(), &mut err) };
-        assert!(err.is_null(), "unexpected boundary error");
-        let verdict: Value =
-            serde_json::from_str(unsafe { CStr::from_ptr(out) }.to_str().unwrap()).unwrap();
-        unsafe { acs_free_string(out) };
-        verdict
+        let out = unsafe { acs_intercept_v08(handle, ctx.as_ptr(), &mut err) };
+        let mut response: Value = serde_json::from_str(&take_response(out, err)).unwrap();
+        response.get_mut("verdict").expect("0.8 verdict").take()
     }
 
     fn valid_manifest_source() -> String {
@@ -2821,14 +2646,27 @@ intervention_points:
         assert_eq!(deny["decision"], "deny");
         assert_eq!(deny["reason"], "blocked_by_test");
 
-        // Unknown interception point fails closed as a verdict, not an
-        // FFI error.
-        let closed = intercept(handle, r#"{"interception_point":"nope"}"#);
+        let closed = intercept(
+            handle,
+            r#"{"interception_point":"output","output":{"content":"hello"}}"#,
+        );
         assert_eq!(closed["decision"], "deny");
-        assert!(closed["reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("runtime_error:"));
+        assert_eq!(closed["reason"], "runtime_error:intervention_point_unknown");
+
+        let mut err = std::ptr::null_mut();
+        let invalid = unsafe {
+            acs_intercept_v08(
+                handle,
+                c"{\"interception_point\":\"nope\"}".as_ptr(),
+                &mut err,
+            )
+        };
+        assert!(invalid.is_null() && !err.is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(err) }.to_str().unwrap(),
+            "expected an Agent Hooks 0.8 interception point"
+        );
+        unsafe { acs_free_string(err) };
 
         unsafe { acs_interceptor_free(handle) };
     }
@@ -2851,6 +2689,7 @@ intervention_points:
 "#;
     const OUTPUT: &str =
         r#"{"interception_point":"output","output":{"content":{"blue.sky":[{"label":"blue"}]}}}"#;
+    const INEXACT_OUTPUT: &CStr = c"{\"interception_point\":\"output\",\"output\":{\"content\":{\"blue.sky\":[{\"label\":\"blue\",\"keep\":1.0000000000000000001}]}}}";
 
     fn take_response(raw: *mut c_char, err: *mut c_char) -> String {
         assert!(err.is_null() && !raw.is_null());
@@ -2859,20 +2698,16 @@ intervention_points:
         response
     }
 
-    fn assert_palette_transport(raw: *mut c_char, err: *mut c_char, with_target: bool) {
-        let verdict: Value = serde_json::from_str(&take_response(raw, err)).unwrap();
-        let mut expected = serde_json::json!({
-            "decision": "transform", "transform": {"path": "$target.label", "value": "navy"}
-        });
-        if with_target {
-            expected["policy_target_segments"] =
-                serde_json::json!(["output", "content", "blue.sky", 0]);
-        }
-        assert_eq!(verdict, expected);
+    fn assert_inexact_context_denies(raw: *mut c_char, err: *mut c_char) {
+        let response: Value = serde_json::from_str(&take_response(raw, err)).unwrap();
+        let verdict = response["verdict"].as_object().unwrap();
+        assert_eq!(verdict["decision"], "deny");
+        assert_eq!(verdict["reason"], "runtime_error:request_invalid");
+        assert!(!verdict.contains_key("transform"));
     }
 
     #[test]
-    fn interceptor_selector_is_opt_in_and_preserves_relative_edit() {
+    fn interceptor_returns_a_whole_target_replacement_and_denies_lossy_input() {
         let path = std::env::temp_dir().join(format!("acs-palette-{}.yaml", std::process::id()));
         std::fs::write(&path, PALETTE).unwrap();
         let name = CString::new(path.to_str().unwrap()).unwrap();
@@ -2882,10 +2717,6 @@ intervention_points:
         assert!(err.is_null() && !handle.is_null());
         let ctx = CString::new(OUTPUT).unwrap();
         unsafe {
-            let raw = acs_intercept(handle, ctx.as_ptr(), &mut err);
-            assert_palette_transport(raw, err, false);
-            let selected = acs_intercept_with_target(handle, ctx.as_ptr(), &mut err);
-            assert_palette_transport(selected, err, true);
             let v08 = acs_intercept_v08(handle, ctx.as_ptr(), &mut err);
             let response = take_response(v08, err);
             assert_eq!(
@@ -2897,12 +2728,14 @@ intervention_points:
                     }
                 })
             );
+            let v08 = acs_intercept_v08(handle, INEXACT_OUTPUT.as_ptr(), &mut err);
+            assert_inexact_context_denies(v08, err);
             acs_interceptor_free(handle);
         }
     }
 
     #[test]
-    fn in_memory_selector_is_opt_in_and_preserves_relative_edit() {
+    fn in_memory_evaluation_preserves_precision_and_fails_closed() {
         let manifest = CString::new(PALETTE).unwrap();
         let mut err = std::ptr::null_mut();
         let handle = unsafe {
@@ -2912,20 +2745,18 @@ intervention_points:
         let ctx = CString::new(OUTPUT).unwrap();
         let point = c"output".as_ptr();
         unsafe {
-            let raw = acs_policy_evaluate(handle, point, ctx.as_ptr(), &mut err);
-            assert_palette_transport(raw, err, false);
-            let selected = acs_policy_evaluate_with_target(handle, point, ctx.as_ptr(), &mut err);
-            assert_palette_transport(selected, err, true);
-
-            let precise = c"{\"out\\u0070ut\":{\"content\":{\"blue.sky\":[{\"label\":\"blue\",\"keep\":1.0000000000000000001}]}}}";
+            let precise =
+                c"{\"out\\u0070ut\":{\"content\":{\"blue.sky\":[{\"label\":\"blue\",\"keep\":1.2500}]}}}";
             let v08 = acs_policy_evaluate_v08(handle, point, precise.as_ptr(), &mut err);
             let response = take_response(v08, err);
-            assert!(response.contains("1.0000000000000000001"));
+            assert!(response.contains("1.2500"));
             let response: Value = serde_json::from_str(&response).unwrap();
             assert_eq!(
                 response["verdict"]["transform"]["output"]["content"]["blue.sky"][0]["label"],
                 "navy"
             );
+            let v08 = acs_policy_evaluate_v08(handle, point, INEXACT_OUTPUT.as_ptr(), &mut err);
+            assert_inexact_context_denies(v08, err);
 
             let startup = acs_policy_evaluate_v08(
                 handle,
@@ -2969,7 +2800,7 @@ intervention_points:
         assert!(handle.is_null() && !err.is_null());
         unsafe { acs_free_string(err) };
 
-        let out = unsafe { acs_intercept(std::ptr::null(), std::ptr::null(), &mut err) };
+        let out = unsafe { acs_intercept_v08(std::ptr::null(), std::ptr::null(), &mut err) };
         assert!(out.is_null() && !err.is_null());
         unsafe { acs_free_string(err) };
     }
@@ -3015,15 +2846,12 @@ intervention_points:
         let point = CString::new("input").unwrap();
         let context = CString::new(r#"{"input": {"text": "hello"}}"#).unwrap();
         let out =
-            unsafe { acs_policy_evaluate(handle, point.as_ptr(), context.as_ptr(), &mut err) };
-        assert!(err.is_null());
-        let verdict: Value =
-            serde_json::from_str(unsafe { CStr::from_ptr(out) }.to_str().unwrap()).unwrap();
-        unsafe { acs_free_string(out) };
+            unsafe { acs_policy_evaluate_v08(handle, point.as_ptr(), context.as_ptr(), &mut err) };
+        let response: Value = serde_json::from_str(&take_response(out, err)).unwrap();
         unsafe { acs_policy_free(handle) };
 
-        assert_eq!(verdict["decision"], "allow");
-        assert_eq!(verdict["reason"], "from-memory");
+        assert_eq!(response["verdict"]["decision"], "allow");
+        assert_eq!(response["verdict"]["reason"], "from-memory");
     }
 
     /// A relative bundle or data path has no manifest directory to resolve

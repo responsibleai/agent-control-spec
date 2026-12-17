@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft. All rights reserved.
 
 use crate::dispatchers::{
-    bundled::{HttpTransport, TransportRequest, TransportResponse, UreqHttpTransport},
+    bundled::{DeadlineHttpTransport, HttpTransport, TransportRequest, TransportResponse},
     constants::*,
     host_env, http, resolve,
 };
@@ -10,6 +10,7 @@ use crate::{AnnotatorDispatcher, AnnotatorInvocation, JsonValue, Limits, Runtime
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LlmAnnotator;
@@ -38,12 +39,11 @@ impl LlmAnnotator {
         preliminary_policy_input: &JsonValue,
         transport: &dyn HttpTransport,
     ) -> Result<JsonValue, RuntimeError> {
-        dispatch_with_transport(
+        self.with_limits(Limits::default()).dispatch_with_transport(
             annotator_name,
             annotator,
             preliminary_policy_input,
             transport,
-            Limits::default(),
         )
     }
 }
@@ -55,12 +55,21 @@ impl AnnotatorDispatcher for LlmAnnotator {
         annotator: &AnnotatorInvocation,
         preliminary_policy_input: &JsonValue,
     ) -> Result<JsonValue, RuntimeError> {
-        dispatch_with_transport(
+        self.dispatch_with_deadline(annotator_name, annotator, preliminary_policy_input, None)
+    }
+
+    fn dispatch_with_deadline(
+        &self,
+        annotator_name: &str,
+        annotator: &AnnotatorInvocation,
+        preliminary_policy_input: &JsonValue,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.with_limits(Limits::default()).dispatch_with_deadline(
             annotator_name,
             annotator,
             preliminary_policy_input,
-            &UreqHttpTransport,
-            Limits::default(),
+            deadline,
         )
     }
 }
@@ -81,6 +90,7 @@ impl ConfiguredLlmAnnotator {
             preliminary_policy_input,
             transport,
             self.limits,
+            None,
         )
     }
 }
@@ -92,11 +102,23 @@ impl AnnotatorDispatcher for ConfiguredLlmAnnotator {
         annotator: &AnnotatorInvocation,
         preliminary_policy_input: &JsonValue,
     ) -> Result<JsonValue, RuntimeError> {
-        self.dispatch_with_transport(
+        self.dispatch_with_deadline(annotator_name, annotator, preliminary_policy_input, None)
+    }
+
+    fn dispatch_with_deadline(
+        &self,
+        annotator_name: &str,
+        annotator: &AnnotatorInvocation,
+        preliminary_policy_input: &JsonValue,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
+        dispatch_with_transport(
             annotator_name,
             annotator,
             preliminary_policy_input,
-            &UreqHttpTransport,
+            &DeadlineHttpTransport(deadline),
+            self.limits,
+            deadline,
         )
     }
 }
@@ -107,6 +129,7 @@ fn dispatch_with_transport(
     preliminary_policy_input: &JsonValue,
     transport: &dyn HttpTransport,
     limits: Limits,
+    deadline: Option<Instant>,
 ) -> Result<JsonValue, RuntimeError> {
     if annotator.field(ANNOTATOR_TYPE).and_then(JsonValue::as_str) != Some(TYPE_LLM) {
         return Err(resolve::failed(
@@ -119,6 +142,7 @@ fn dispatch_with_transport(
         &annotator.fields,
         annotator.url_sourced,
         limits,
+        deadline,
     )?;
     let policy_target =
         resolve::policy_target_text(annotator_name, annotator, preliminary_policy_input)?;
@@ -196,6 +220,7 @@ impl LlmConfig {
         fields: &BTreeMap<String, JsonValue>,
         url_sourced: bool,
         limits: Limits,
+        deadline: Option<Instant>,
     ) -> Result<Self, RuntimeError> {
         let provider = LlmProvider::parse(http::optional_string_field(fields, FIELD_PROVIDER))
             .map_err(|error| resolve::failed(annotator_name, error))?;
@@ -210,8 +235,11 @@ impl LlmConfig {
         let prompt = match crate::annotation::system_prompt_source(fields)
             .map_err(|err| resolve::failed(annotator_name, err.detail()))?
         {
-            Some(source) => crate::manifest::fetch_pinned_https_text(&source, limits)
-                .map_err(|err| resolve::failed(annotator_name, err.detail()))?,
+            Some(source) => crate::manifest::fetch_pinned_https_text(
+                &source,
+                limits.with_url_deadline(deadline),
+            )
+            .map_err(|err| resolve::failed(annotator_name, err.detail()))?,
             None => http::optional_string_field(fields, FIELD_SYSTEM_PROMPT)
                 .or_else(|| http::optional_string_field(fields, FIELD_PROMPT))
                 .unwrap_or(DEFAULT_SYSTEM_PROMPT)

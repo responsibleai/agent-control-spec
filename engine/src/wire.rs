@@ -17,14 +17,28 @@
 use crate::error::RuntimeError;
 use crate::limits::Limits;
 use crate::perf_telemetry::PerfTelemetry;
+use crate::{JsonPath, PathRoot};
 #[cfg(feature = "streaming")]
 use serde_json::Map;
 use serde_json::{json, Value};
+
+mod hooks_v08;
+pub(crate) use hooks_v08::deny_hook_response;
+#[cfg(feature = "streaming")]
+pub(crate) use hooks_v08::stream_verdict_decision;
+pub use hooks_v08::{serialize_hook_response, serialize_invalid_hook_request};
 
 #[cfg(feature = "streaming")]
 use crate::stream_session::{
     StreamCompletion, StreamEndReason, StreamSessionConfig, StreamWatermark,
 };
+
+/// Extracts the effective snapshot selector from an evaluation's policy input.
+pub fn snapshot_target(input: &Value) -> Option<JsonPath> {
+    let selector = input.get("policy_target")?.get("path")?.as_str()?;
+    let path = JsonPath::parse_with_snapshot_alias(selector).ok()?;
+    (path.root() == PathRoot::Snap).then_some(path)
+}
 
 /// Parse a perf telemetry level's wire name.
 pub fn parse_perf_telemetry(value: &str) -> Result<PerfTelemetry, RuntimeError> {
