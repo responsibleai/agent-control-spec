@@ -9,6 +9,8 @@
   paths are limited to 32 components. The Python SDK's
   `agent_control_spec.authoring.REGORUS_AST_VERSION` is now `"0.15.0"`; install
   the SDK and generator from the same checkout.
+- **Breaking (Rust): minimum supported Rust version is now 1.95** (was 1.89).
+  Regorus 0.15 requires `parking_lot` 0.13, which requires Rust 1.95.
 
 - **Agent Hooks 0.8 is the default wire format for new Rust integrations.**
   Register the policy with `ActivatedPolicy::register_hooks`; no ACS
