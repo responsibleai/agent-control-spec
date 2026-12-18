@@ -47,9 +47,9 @@ def require_regorus_ast() -> Callable[[str], list[dict[str, Any]]]:
             "generator from the same checkout"
         ) from None
 
-    if REGORUS_AST_VERSION != "0.12.0" or not callable(parse_rego_ast):
+    if REGORUS_AST_VERSION != "0.15.0" or not callable(parse_rego_ast):
         raise RuntimeError(
-            "this generator requires ACS's Regorus 0.12.0 authoring support; "
+            "this generator requires ACS's Regorus 0.15.0 authoring support; "
             "install the SDK and generator from the same checkout with "
             "'python -m pip install ./sdk/python ./generator'"
         )
