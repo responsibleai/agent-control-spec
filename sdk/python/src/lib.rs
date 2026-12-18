@@ -1293,6 +1293,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_manifests, m)?)?;
     m.add_function(wrap_pyfunction!(supported_manifest_versions, m)?)?;
     m.add_function(wrap_pyfunction!(parse_rego_ast, m)?)?;
-    m.add("REGORUS_AST_VERSION", "0.12.0")?;
+    m.add("REGORUS_AST_VERSION", "0.15.0")?;
     Ok(())
 }

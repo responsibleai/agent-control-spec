@@ -47,7 +47,7 @@ def test_old_sdk_fails_before_any_model_call(monkeypatch):
 def test_unknown_ast_version_fails_before_any_model_call(monkeypatch):
     monkeypatch.setattr(authoring, "REGORUS_AST_VERSION", "future-version")
     model = StubLanguageModel([minimal_plan()])
-    with pytest.raises(RuntimeError, match="Regorus 0.12.0"):
+    with pytest.raises(RuntimeError, match="Regorus 0.15.0"):
         GenerationEngine(model).generate(prompt="synthetic", write=False)
     assert not model.prompts
 

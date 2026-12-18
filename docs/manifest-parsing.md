@@ -125,4 +125,4 @@ Both parser crates have a single registry owner, `bourumir-wyngs`, rather than a
 team. That remains a supply-chain concentration risk, not a correctness finding.
 Their grouped dependency updates need human review and the manifest corpus
 tests; a successful resolver update is not parser-compatibility evidence.
-The MSRV CI job checks the locked workspace with all features on Rust 1.89.0.
+The MSRV CI job checks the locked workspace with all features on Rust 1.95.0.
