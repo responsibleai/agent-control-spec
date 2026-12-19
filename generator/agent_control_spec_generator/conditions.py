@@ -262,6 +262,8 @@ class ConditionInfo:
     tools: frozenset[str]
     uses_tool: bool
     warnings: tuple[str, ...] = ()
+    references: tuple[tuple[Any, ...], ...] = ()
+    input_dependencies: tuple[tuple[Any, ...], ...] = ()
 
 
 # Keep authoring evaluation free of network, host/environment introspection,
@@ -436,6 +438,8 @@ def inspect_conditions(conditions: tuple[str, ...], point: str) -> ConditionInfo
     annotators: set[str] = set()
     tools: set[str] = set()
     references = [resolved(node) for node in nodes if node.get("type") == "ref"]
+    lookup_operands: set[int] = set()
+    lookup_references: list[tuple[Any, ...]] = []
     # object.get is also an input read; resolve its literal key before checking
     # the five-member policy input and discovering annotation dependencies.
     for name, args in calls:
@@ -448,6 +452,10 @@ def inspect_conditions(conditions: tuple[str, ...], point: str) -> ConditionInfo
                         "object.get needs a literal key at the input/annotation root"
                     )
                 references.extend((*root, key) for key in keys)
+                if keys:
+                    # Literal lookups need not capture the entire argument object.
+                    lookup_operands.add(id(args[0]))
+                    lookup_references.extend((*root, key) for key in keys)
         if name in _REGEX_ARGS:
             index = _REGEX_ARGS[name]
             values = literals(args[index]) if len(args) > index else []
@@ -573,10 +581,18 @@ def inspect_conditions(conditions: tuple[str, ...], point: str) -> ConditionInfo
                 "can form a Cartesian product; test realistic input sizes"
             ),
         )
+    dependencies = [
+        resolved(node)
+        for node in nodes
+        if node.get("type") == "ref" and id(node) not in lookup_operands
+    ]
+    dependencies.extend(lookup_references)
     return ConditionInfo(
         tuple(dict.fromkeys(patterns)),
         frozenset(annotators),
         frozenset(tools),
         uses_tool,
         warnings,
+        tuple(dict.fromkeys(ref for ref in references if ref and ref[0] == "input")),
+        tuple(dict.fromkeys(ref for ref in dependencies if ref and ref[0] == "input")),
     )

@@ -74,7 +74,7 @@ def write_artifacts(path: Path, files: dict[str, str]) -> Path | None:
         for name, content in files.items():
             target = stage / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            target.write_text(content, encoding="utf-8", newline="")
         if path.exists():
             backup = path.parent / f".{path.name}.backup-{uuid.uuid4().hex}"
             path.rename(backup)

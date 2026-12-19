@@ -5,6 +5,12 @@ and asks a model for a JSON policy plan. It renders the plan as an ACS manifest,
 Rego module, and review report. The output is a draft. Review the rules and test
 them against your application's inputs before activating the policy.
 
+For a deliberately limited local source-to-patch draft, see
+[Python/HTTPX scanning](scan/README.md). It supports selected plain Python entry
+guards, not arbitrary workflows or framework instrumentation. Scanning does not
+execute the target application or create a pull request; generated changes
+require human review.
+
 ## Install from this checkout
 
 The generator is a separate Python package with version metadata kept in lockstep

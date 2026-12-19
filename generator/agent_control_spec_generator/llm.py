@@ -183,7 +183,7 @@ class OpenAICompatibleLanguageModel:
         elif self.is_azure and not parsed.path.strip("/"):
             self.api_base += "/openai/v1"
 
-    def complete(self, system: str, user: str) -> str:
+    def request_headers(self) -> dict[str, str]:
         if not self.api_key:
             raise ProviderError("ACS_GENERATOR_API_KEY is required")
         if not isinstance(self.api_key, str) or any(
@@ -192,6 +192,15 @@ class OpenAICompatibleLanguageModel:
             raise ProviderError(
                 "API key contains whitespace or a control character/non-ASCII character"
             )
+        headers = {"Content-Type": "application/json"}
+        if self.is_azure:
+            headers["api-key"] = self.api_key
+        else:
+            headers["Authorization"] = "Bearer " + self.api_key
+        return headers
+
+    def complete(self, system: str, user: str) -> str:
+        headers = self.request_headers()
         payload = {
             "model": self.model,
             "messages": [
@@ -204,11 +213,6 @@ class OpenAICompatibleLanguageModel:
         url = self.api_base + "/chat/completions"
         if self.api_version:
             url += "?" + parse.urlencode({"api-version": self.api_version})
-        headers = {"Content-Type": "application/json"}
-        if self.is_azure:
-            headers["api-key"] = self.api_key
-        else:
-            headers["Authorization"] = "Bearer " + self.api_key
         req = request.Request(
             url, json.dumps(payload).encode("utf-8"), headers, method="POST"
         )

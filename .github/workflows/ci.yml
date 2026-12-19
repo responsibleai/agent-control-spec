@@ -131,15 +131,19 @@ jobs:
           "$RUNNER_TEMP/acs-polling-no-cloud/bin/python" -I -c \
             "import importlib.util; import agent_control_spec_remote_policy; from agent_control_spec_remote_policy.auth import AuthorizationProvider; from agent_control_spec_remote_policy.azure import AzureAuthorizationProvider; assert AuthorizationProvider in AzureAuthorizationProvider.__mro__; assert all(importlib.util.find_spec(name) is None for name in ('azure', 'aiohttp'))"
           uv pip check --python "$RUNNER_TEMP/acs-polling-no-cloud/bin/python"
-      - name: Install and test the policy generator
-        # --no-deps because agent-control-spec is already installed above from
-        # this tree; resolving it would pull the published wheel instead and
-        # the generator would then be validated against a different engine
-        # than the one under test.
+      - name: Test installed generator wheels with isolated locked dependencies
         run: |
-          uv pip install --system --no-deps ./generator
-          pytest generator -v -o pythonpath=
-          python -c "import pathlib, agent_control_spec_generator as g; assert pathlib.Path('generator').resolve() not in pathlib.Path(g.__file__).resolve().parents"
+          set -euo pipefail
+          uv build generator --wheel --out-dir dist
+          uv venv .ci-generator
+          py="$PWD/.ci-generator/bin/python"
+          uv pip install --python "$py" --require-hashes -r generator/scan/requirements-test.lock
+          uv pip install --python "$py" --no-deps "$ACS_CORE_WHEEL" dist/agent_control_spec_generator-*.whl
+          uv pip check --python "$py"
+          "$py" -I -c "import pathlib, agent_control_spec_generator as g; assert pathlib.Path('generator').resolve() not in pathlib.Path(g.__file__).resolve().parents; import agent_control_spec_generator.scan.service"
+          "$py" -I -m pytest generator -v -o pythonpath=
+          "$py" -I generator/examples/payments_agent.py
+          "$py" -I -m pytest generator/scan/tests/test_plain_httpx.py -v -o pythonpath= -k native_httpx_guard
       - name: Test documentation with the checkout build
         run: python -m unittest discover -s examples/python_composition -v
       - name: Test documentation with the published Python packages
@@ -191,24 +195,41 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: "3.12" }
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-      - name: Install and test the Python binding and generator
+      - name: Install and test the Python binding
         # This advisory job installs the core package, the optional polling
         # package and the generator with freshly resolved Python
         # dependencies rather than from requirements-dev.lock (which is
         # compiled --universal and would install here too); the Rust side
         # stays pinned via [tool.maturin] locked=true. The toolchain
-        # installed above builds sdk/python itself. agent-hooks-sdk 0.1.0b2
+        # installed above builds sdk/python itself. agent-hooks-sdk 0.1.0b3
         # ships wheels for Linux, macOS and Windows, so nothing builds it
         # from the sdist.
         shell: bash
         run: |
-          uv pip install --system ./sdk/python "./sdk/remote-policy/python[azure]" ./generator pytest==9.1.1
+          uv pip install --system ./sdk/python "./sdk/remote-policy/python[azure]" pytest==9.1.1
           # Each suite needs its own pytest configuration: SDK importlib mode
           # must not override the generator's shared-fixture imports.
           pytest sdk/python/tests -v
           pytest sdk/remote-policy/python/tests_remote_policy -v
-          pytest generator -v -o pythonpath=
-          python -c "import pathlib, agent_control_spec_generator as g; assert pathlib.Path('generator').resolve() not in pathlib.Path(g.__file__).resolve().parents"
+      - name: Test installed generator wheels with isolated locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv build sdk/python --wheel --out-dir dist
+          uv build generator --wheel --out-dir dist
+          uv venv .ci-generator
+          if [ "$RUNNER_OS" = Windows ]; then
+            py="$PWD/.ci-generator/Scripts/python.exe"
+          else
+            py="$PWD/.ci-generator/bin/python"
+          fi
+          uv pip install --python "$py" --require-hashes -r generator/scan/requirements-test.lock
+          uv pip install --python "$py" --no-deps dist/agent_control_spec-*.whl dist/agent_control_spec_generator-*.whl
+          uv pip check --python "$py"
+          "$py" -I -c "import pathlib, agent_control_spec_generator as g; assert pathlib.Path('generator').resolve() not in pathlib.Path(g.__file__).resolve().parents; import agent_control_spec_generator.scan.service"
+          "$py" -I -m pytest generator -v -o pythonpath=
+          "$py" -I generator/examples/payments_agent.py
+          "$py" -I -m pytest generator/scan/tests/test_plain_httpx.py -v -o pythonpath= -k native_httpx_guard
 
   lint:
     runs-on: ubuntu-latest
