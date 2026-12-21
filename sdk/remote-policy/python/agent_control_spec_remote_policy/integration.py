@@ -29,9 +29,9 @@ from .ports import PolicyPollerFactory, PolicySourceFactory
 if TYPE_CHECKING:
     from agent_control_spec.loading import AsyncPolicyEvaluator, PolicyEvaluation
 
-if getattr(agent_control_spec, "MANAGED_ACTIVATION_API_VERSION", None) != 1:
+if getattr(agent_control_spec, "MANAGED_ACTIVATION_API_VERSION", None) != 2:
     raise PolicyUsageError(
-        "Managed activation requires agent-control-spec with managed activation API 1; "
+        "Managed activation requires agent-control-spec with managed activation API 2; "
         "install a compatible core release. Low-level polling remains available."
     )
 

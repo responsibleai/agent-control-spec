@@ -84,7 +84,7 @@ else:
         try:
             access()
         except optional.PolicyUsageError as error:
-            assert "managed activation API 1" in str(error)
+            assert "managed activation API 2" in str(error)
         else:
             raise AssertionError("unsupported managed access must be actionable")
 """
@@ -370,7 +370,7 @@ def test_new_core_rejects_missing_optional_managed_capability(
 
     path = write_config(tmp_path, configuration(1))
     monkeypatch.delattr(optional, "MANAGED_ACTIVATION_API_VERSION")
-    with pytest.raises(RemotePolicyDependencyError, match="managed activation API 1"):
+    with pytest.raises(RemotePolicyDependencyError, match="managed activation API 2"):
         ActivatedPolicy.activate(str(path))
 
 

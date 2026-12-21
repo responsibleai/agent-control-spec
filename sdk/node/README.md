@@ -55,10 +55,14 @@ annotators make HTTPS calls during evaluation when the manifest declares
 annotators, and evaluation blocks for the annotator budget. A manifest
 with no annotators makes no network call.
 
-`intercept` evaluates on a thread of its own and returns a Promise, so
-the emitter's timeout can preempt the engine and any dispatcher that
-awaits, and host dispatchers may return a Promise; `interceptSync`
-evaluates inline on the JS thread, which nothing can preempt.
+`intercept` evaluates on a dedicated worker thread and returns a Promise,
+so a host deadline (for example `Promise.race` with a fail-closed timeout
+returning `{ decision: "deny", reason: "host_error:interceptor_timeout" }`)
+can preempt the engine and any async host dispatcher without blocking the
+event loop; `interceptSync` evaluates inline on the JS thread, which
+nothing can preempt. Pass trusted host identity via `{ agentId }` on
+`AcsInterceptor` or `ActivatedPolicy`; untrusted request `agent` /
+`envelope.agent` fields are stripped before evaluation.
 
 ## Activating a policy version
 

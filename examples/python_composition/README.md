@@ -15,7 +15,7 @@ and invokes an inert refund operation only when permitted.
 
 The tests execute the guide's Python blocks and the SDK README snippets.
 They also check transform visibility, denied invocations, evaluation errors,
-unbound points, and approval stop/resume behavior. No private service,
+unbound points, and approval-offered denial payloads. No private service,
 annotator, or paid model is required.
 
 The example targets Agent Hooks 0.8 (`spec: "agent-hooks/0.8"`). The previous

@@ -53,7 +53,7 @@ def v08_post_tool_call(
     name: str = "search",
     args: dict[str, Any] | None = None,
     value: Any = "r",
-    status: str = "ok",
+    is_error: bool = False,
 ) -> dict[str, Any]:
     return {
         "spec": AGENT_HOOKS_SPEC,
@@ -65,23 +65,23 @@ def v08_post_tool_call(
             "args": {} if args is None else args,
         },
         "tool_result": {
-            "id": call_id,
-            "status": status,
             "value": value,
+            "is_error": is_error,
         },
     }
 
 
 def v08_pre_model_call(
     *,
-    model: str = "test-model",
+    model: str | dict[str, Any] = "test-model",
     messages: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    model_obj = {"id": model} if isinstance(model, str) else model
     return {
         "spec": AGENT_HOOKS_SPEC,
         "timestamp": _DEFAULT_TIMESTAMP,
         "interception_point": "pre_model_call",
-        "model": model,
+        "model": model_obj,
         "messages": [{"role": "user", "content": "hello"}]
         if messages is None
         else messages,
@@ -90,16 +90,17 @@ def v08_pre_model_call(
 
 def v08_post_model_call(
     *,
-    model: str = "test-model",
+    model: str | dict[str, Any] = "test-model",
     content: Any = "ok",
     tool_calls: list[dict[str, Any]] | None = None,
     finish_reason: str = "stop",
 ) -> dict[str, Any]:
+    model_obj = {"id": model} if isinstance(model, str) else model
     return {
         "spec": AGENT_HOOKS_SPEC,
         "timestamp": _DEFAULT_TIMESTAMP,
         "interception_point": "post_model_call",
-        "model": model,
+        "model": model_obj,
         "response": {
             "content": content,
             "tool_calls": [] if tool_calls is None else tool_calls,
@@ -153,16 +154,16 @@ class V08ContextBuilder:
         name: str = "search",
         args: dict[str, Any] | None = None,
         value: Any = "r",
-        status: str = "ok",
+        is_error: bool = False,
     ) -> dict[str, Any]:
         return v08_post_tool_call(
-            call_id=call_id, name=name, args=args, value=value, status=status
+            call_id=call_id, name=name, args=args, value=value, is_error=is_error
         )
 
     def pre_model_call(
         self,
         *,
-        model: str = "test-model",
+        model: str | dict[str, Any] = "test-model",
         messages: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         return v08_pre_model_call(model=model, messages=messages)
@@ -170,7 +171,7 @@ class V08ContextBuilder:
     def post_model_call(
         self,
         *,
-        model: str = "test-model",
+        model: str | dict[str, Any] = "test-model",
         content: Any = "ok",
         tool_calls: list[dict[str, Any]] | None = None,
         finish_reason: str = "stop",

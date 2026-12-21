@@ -31,32 +31,34 @@ export class V08ContextBuilder {
     };
   }
 
-  postToolCall(callId = "t1", name = "search", args = {}, value = "r", status = "ok") {
+  postToolCall(callId = "t1", name = "search", args = {}, value = "r", isError = false) {
     return {
       spec: SPEC,
       timestamp: DEFAULT_TIMESTAMP,
       interception_point: "post_tool_call",
       tool_call: { id: callId, name, args },
-      tool_result: { id: callId, status, value },
+      tool_result: { value, is_error: isError },
     };
   }
 
   preModelCall(model = "test-model", messages = [{ role: "user", content: "hello" }]) {
+    const modelObj = typeof model === "string" ? { id: model } : model;
     return {
       spec: SPEC,
       timestamp: DEFAULT_TIMESTAMP,
       interception_point: "pre_model_call",
-      model,
+      model: modelObj,
       messages,
     };
   }
 
   postModelCall(model = "test-model", content = "ok", toolCalls = [], finishReason = "stop") {
+    const modelObj = typeof model === "string" ? { id: model } : model;
     return {
       spec: SPEC,
       timestamp: DEFAULT_TIMESTAMP,
       interception_point: "post_model_call",
-      model,
+      model: modelObj,
       response: { content, tool_calls: toolCalls, finish_reason: finishReason },
     };
   }

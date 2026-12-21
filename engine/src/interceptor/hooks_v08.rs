@@ -2,7 +2,6 @@
 
 use crate::{wire, ActivatedPolicy, InterceptionPoint, JsonValue, RuntimeError};
 use agent_hooks::v08::{BindingOptions, HookEmitterBuilder, RawHookCall, RawHookOutcome};
-use serde_json::json;
 #[cfg(feature = "tokio")]
 use std::sync::atomic::Ordering;
 use std::sync::{atomic::AtomicBool, Arc};
@@ -19,11 +18,9 @@ pub(crate) fn register_hooks(
     agent_id: Option<&str>,
     name: &str,
 ) -> Result<HookEmitterBuilder, RuntimeError> {
-    if agent_id.is_some_and(|id| id.trim().is_empty()) {
-        return Err(RuntimeError::ManifestInvalid(
-            "Agent Hooks agent_id must not be empty or whitespace".into(),
-        ));
-    }
+    wire::validate_agent_id(agent_id).map_err(|_| {
+        RuntimeError::ManifestInvalid("Agent Hooks agent_id must not be empty or whitespace".into())
+    })?;
     let agent_id: Option<Arc<str>> = agent_id.map(Arc::from);
     #[cfg(feature = "tokio")]
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
@@ -128,13 +125,7 @@ fn evaluate_hook(
         Err(error) => return wire::serialize_invalid_hook_request(error.message()).into(),
     };
 
-    snapshot.remove("agent");
-    if let Some(JsonValue::Object(envelope)) = snapshot.get_mut("envelope") {
-        envelope.remove("agent");
-    }
-    if let Some(id) = agent_id {
-        snapshot.insert("agent".into(), json!({"id": id}));
-    }
+    wire::apply_trusted_identity(&mut snapshot, agent_id);
 
     let Some(result) = policy.runtime().evaluate_point_with_budget(
         point,

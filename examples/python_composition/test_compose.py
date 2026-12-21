@@ -304,6 +304,40 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.verdict.reason, "order_not_permitted")
         self.assertEqual(self.ledger, [])
 
+    async def test_nested_args_transform_and_parallel_transform_semantics(self):
+        # Nested dict args must deep-thaw without TypeError on MappingProxyType.
+        nested_req = refund_request("nested-1", "A-1001", 150)
+        nested_req["tool_call"]["args"]["metadata"] = {"channel": {"region": "us-east"}}
+        record = await refund(self.host, nested_req, self.ledger)
+        self.assertTrue(record.proceeds)
+        self.assertEqual(record.effective_args["amount"], 100)
+        self.assertEqual(
+            record.effective_args["metadata"], {"channel": {"region": "us-east"}}
+        )
+
+        # Parallel profile with a single transforming control applies that transform.
+        single_parallel = SequentialHookHost(
+            [("limits", AcsInterceptor(str(EXAMPLE / "limits.yaml")))],
+            profile="parallel/strictest",
+        )
+        single_record = await refund(single_parallel, context(amount=150), [])
+        self.assertTrue(single_record.proceeds)
+        self.assertEqual(single_record.effective_args["amount"], 100)
+
+        # Parallel profile with two transforming controls denies with transform_conflict.
+        conflict_parallel = SequentialHookHost(
+            [
+                ("limits_a", AcsInterceptor(str(EXAMPLE / "limits.yaml"))),
+                ("limits_b", AcsInterceptor(str(EXAMPLE / "limits.yaml"))),
+            ],
+            profile="parallel/strictest",
+        )
+        conflict_record = await refund(conflict_parallel, context(amount=150), [])
+        self.assertFalse(conflict_record.proceeds)
+        self.assertEqual(
+            conflict_record.verdict.reason, "host_error:transform_conflict"
+        )
+
     async def test_invalid_amounts_fail_closed(self):
         for amount in (-1, 0, True, "40", None):
             with self.subTest(amount=amount):

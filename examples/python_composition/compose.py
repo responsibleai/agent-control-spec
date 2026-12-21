@@ -59,7 +59,7 @@ class SequentialHookHost:
         effective = copy.deepcopy(request)
         contributions: list[ControlContribution] = []
         denied: HookVerdict | None = None
-        transformed: HookVerdict | None = None
+        transforms: list[HookVerdict] = []
 
         for name, control in self._controls:
             current = effective if self.profile == "sequential/run_all" else request
@@ -71,18 +71,35 @@ class SequentialHookHost:
             elif (
                 verdict.decision is Decision.TRANSFORM and verdict.transform is not None
             ):
-                transformed = verdict
+                transforms.append(verdict)
                 if self.profile == "sequential/run_all" and "args" in verdict.transform:
+                    thawed_args = verdict.to_wire()["transform"]["args"]
                     effective["tool_call"] = {
                         **effective["tool_call"],
-                        "args": copy.deepcopy(dict(verdict.transform["args"])),
+                        "args": thawed_args,
                     }
 
         if denied is not None:
             combined = denied
             proceeds = False
-        elif transformed is not None:
-            combined = transformed
+        elif self.profile == "parallel/strictest" and len(transforms) > 1:
+            combined = HookVerdict.deny(
+                reason="host_error:transform_conflict",
+                message="multiple parallel controls proposed transforms",
+            )
+            proceeds = False
+        elif transforms:
+            combined = transforms[-1]
+            if (
+                self.profile == "parallel/strictest"
+                and combined.transform is not None
+                and "args" in combined.transform
+            ):
+                thawed_args = combined.to_wire()["transform"]["args"]
+                effective["tool_call"] = {
+                    **effective["tool_call"],
+                    "args": thawed_args,
+                }
             proceeds = True
         else:
             combined = HookVerdict.allow()

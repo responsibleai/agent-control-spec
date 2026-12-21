@@ -169,3 +169,156 @@ def test_hook_verdict_replace_resets_raw_json_and_validates_strictly():
     validate_transform_path("$target[0].content")
     with pytest.raises(ValueError):
         validate_transform_path("$snapshot.messages")
+
+
+def test_result_labels_roundtrip_and_invalid_spec_or_schema_fails_closed():
+    from agent_control_spec import HookResponse, HookVerdict, StreamSession
+
+    dispatched = 0
+
+    def label_policy(_invocation):
+        nonlocal dispatched
+        dispatched += 1
+        return {
+            "decision": "allow",
+            "result_labels": ["pii", "internal"],
+        }
+
+    manifest = """
+agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  ifc:
+    type: custom
+    adapter: host
+intervention_points:
+  post_tool_call:
+    policy_target: "$.tool_result"
+    policy:
+      id: ifc
+  pre_model_call:
+    policy_target: "$.messages"
+    policy:
+      id: ifc
+"""
+    policy = ActivatedPolicy.from_memory(manifest, {}, policy_dispatcher=label_policy)
+    verdict = policy.evaluate(
+        "post_tool_call",
+        {
+            "spec": "agent-hooks/0.8",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "interception_point": "post_tool_call",
+            "tool_call": {"id": "c1", "name": "read_db", "args": {}},
+            "tool_result": {"value": "ssn=123", "is_error": False},
+        },
+    )
+    assert dispatched == 1
+    assert verdict.decision is Decision.ALLOW
+    assert verdict.result_labels == ("pii", "internal")
+    assert verdict.to_wire()["result_labels"] == ["pii", "internal"]
+    assert HookVerdict.from_json(verdict.to_wire_json()).result_labels == (
+        "pii",
+        "internal",
+    )
+
+    # Legacy 0.1 spec and schema-invalid 0.8 requests fail closed before dispatch.
+    for bad_point, bad_req in [
+        (
+            "post_tool_call",
+            {
+                "spec": "agent-hooks/0.1",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "interception_point": "post_tool_call",
+                "tool_call": {"id": "c1", "name": "read_db", "args": {}},
+                "tool_result": {"value": "x", "is_error": False},
+            },
+        ),
+        (
+            "pre_model_call",
+            {
+                "spec": "agent-hooks/0.8",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "interception_point": "pre_model_call",
+                "model": "string-not-object",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        ),
+    ]:
+        denied = policy.evaluate(bad_point, bad_req)
+        assert denied.decision is Decision.DENY
+        assert denied.reason == "runtime_error:request_invalid"
+    assert dispatched == 1
+
+    # Valid extensions and unknown top-level response fields are tolerated per §4.5.
+    response = HookResponse.from_json(
+        '{"verdict":{"decision":"allow","result_labels":["pii"]},"extensions":{"acme":{"trace":1}},"future_field":true}'
+    )
+    assert response.verdict.result_labels == ("pii",)
+    assert response.extensions == {"acme": {"trace": 1}}
+    with pytest.raises(ValueError):
+        HookVerdict.from_response_json(
+            '{"verdict":{"decision":"allow"},"extensions":{"BadKey":{}}}'
+        )
+
+    # StreamSession.record_verdict unwraps 0.8 response envelopes with extensions.
+    session = StreamSession(
+        {
+            "tracks": ["content"],
+            "tasks": {
+                "guard": {
+                    "source_type": "content",
+                    "tracks": ["content"],
+                    "chunk_size": 4,
+                    "overlap": 0,
+                    "fail_closed_on": ["deny"],
+                }
+            },
+        }
+    )
+    session.append("content", "abcd")
+    session.record_verdict(
+        "guard",
+        "content",
+        0,
+        4,
+        {
+            "verdict": {"decision": "allow"},
+            "extensions": {"acme": {"checked": True}},
+        },
+    )
+    assert session.advance("content") == 4
+
+
+def test_local_pinned_async_interceptor_accepts_matching_agent_id():
+    import asyncio
+
+    from agent_control_spec import AsyncAcsInterceptor
+
+    manifest = """
+agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  allow_all:
+    type: custom
+    adapter: host
+intervention_points:
+  input:
+    policy_target: "$.input"
+    policy:
+      id: allow_all
+"""
+    policy = ActivatedPolicy.from_memory(
+        manifest,
+        {},
+        policy_dispatcher=lambda _inv: {"decision": "allow"},
+        agent_id="pinned-agent",
+    )
+
+    async def run() -> None:
+        async with AsyncAcsInterceptor(policy) as adapter:
+            verdict = await adapter.intercept(
+                v08_input("hello"), agent_id="pinned-agent"
+            )
+            assert verdict.decision is Decision.ALLOW
+            with pytest.raises(ValueError, match="disagrees"):
+                await adapter.intercept(v08_input("hello"), agent_id="other-agent")
+
+    asyncio.run(run())

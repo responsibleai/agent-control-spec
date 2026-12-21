@@ -200,9 +200,9 @@ jobs:
         # dependencies rather than from requirements-dev.lock (which is
         # compiled --universal and would install here too); the Rust side
         # stays pinned via [tool.maturin] locked=true. The toolchain
-        # installed above builds sdk/python itself. agent-hooks-sdk 0.1.0b2
-        # ships wheels for Linux, macOS and Windows, so nothing builds it
-        # from the sdist.
+        # installed above builds sdk/python itself (including the bundled
+        # Rust agent-hooks-sdk 0.8 schema layer; no separate Python
+        # agent-hooks-sdk package is required).
         shell: bash
         run: |
           uv pip install --system ./sdk/python "./sdk/remote-policy/python[azure]" ./generator pytest==9.1.1

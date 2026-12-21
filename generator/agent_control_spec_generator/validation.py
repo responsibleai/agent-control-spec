@@ -252,7 +252,7 @@ def _contexts_for(point: str, tool_names: list[str]) -> list[dict[str, Any]]:
             {
                 **base,
                 "interception_point": "pre_model_call",
-                "model": "acs-generator-smoke",
+                "model": {"id": "acs-generator-smoke"},
                 "messages": [{"role": "user", "content": text}],
             }
         ]
@@ -261,7 +261,7 @@ def _contexts_for(point: str, tool_names: list[str]) -> list[dict[str, Any]]:
             {
                 **base,
                 "interception_point": "post_model_call",
-                "model": "acs-generator-smoke",
+                "model": {"id": "acs-generator-smoke"},
                 "response": {
                     "content": text,
                     "tool_calls": [],
@@ -284,7 +284,7 @@ def _contexts_for(point: str, tool_names: list[str]) -> list[dict[str, Any]]:
                 **base,
                 "interception_point": "post_tool_call",
                 "tool_call": {"id": f"smoke-{name}", "name": name, "args": {}},
-                "tool_result": {"id": f"smoke-{name}", "status": "ok", "value": text},
+                "tool_result": {"value": text, "is_error": False},
             }
             for name in names
         ]

@@ -50,10 +50,11 @@ from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
 policy = ActivatedPolicy.activate("policies.yaml")
 
 
-async def serve(emitter):
+async def serve(request, *, agent_id: str | None = None):
     async with AsyncAcsInterceptor(policy) as control:
-        emitter.register(control, control.name)
-        # Emit host-owned contexts and use the enforced target.
+        verdict = await control.intercept(request, agent_id=agent_id)
+        # Apply whole-member transforms or deny before executing the effect.
+        return verdict
 ```
 
 For local manifests, activation performs the existing native preparation.

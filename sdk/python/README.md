@@ -84,14 +84,15 @@ async def serve():
         }
         verdict = await control.intercept(request)
         if verdict.decision is Decision.TRANSFORM and verdict.transform is not None:
-            return dict(verdict.transform["args"])
+            return verdict.to_wire()["transform"]["args"]
         if verdict.decision is Decision.ALLOW:
             return request["tool_call"]["args"]
         raise RuntimeError(f"blocked: {verdict.reason}")
 ```
 
-This isolated tool-call example returns an amount capped to 100. It is
-not a complete lifecycle host: a strict control must also bind any other
+This isolated tool-call example returns an amount capped to 100 (using
+`verdict.to_wire()["transform"]["args"]` to deep-thaw read-only nested mappings).
+It is not a complete lifecycle host: a strict control must also bind any other
 points that host emits, or the host must explicitly configure its scope.
 
 The default is `Scope.STRICT`: evaluate every point, including unbound
@@ -104,9 +105,8 @@ and turns them into allows. Invalid point names remain boundary errors;
 bound-point runtime failures remain denials. Keep emitting every host
 lifecycle point so other registered controls still run. A scoped allow
 is only this control's verdict, not a global exemption.
-It carries `acs_point_unbound` in the record's per-interceptor
-`verdicts[].reason`, so readers can distinguish a bypass from an
-ordinary bare allow. The combined verdict may discard an allow reason.
+It carries `acs_point_unbound` in `verdict.reason`, so hosts can
+distinguish a bypass from an ordinary bare allow.
 
 ### Admission, cancellation, and shutdown
 
@@ -120,12 +120,13 @@ The adapter does not put overflow evaluations into the executor queue.
 | Waiter count reaches `max_pending` (default 64) | Immediate deny, `runtime_error:acs_async_capacity_exceeded`. |
 
 Import `Saturation` from `agent_control_spec`; the equivalent strings
-`"reject"` and `"wait"` are also accepted. The five-second admission
-default matches the emitter's default interceptor budget. These are
-independent settings, not automatic deadline sharing. A shorter emitter
-timeout still caps the combined wait and evaluation; standalone calls
-retain a finite admission limit. Set a shorter admission timeout when
-earlier rejection is preferable.
+`"reject"` and `"wait"` are also accepted. `admission_timeout` bounds only
+how long a queued call waits for a worker slot; it does not cap the native
+evaluation itself. Enforce an end-to-end host deadline around
+`await control.intercept(...)` (for example with `asyncio.wait_for(..., timeout=...)`,
+denying fail-closed on `TimeoutError`) when you want one budget across wait
+and evaluation. Set a shorter admission timeout when earlier rejection is
+preferable.
 
 Admission uses elapsed time, including event-loop delays, through
 submission of a queued call. A busy loop can consume the budget even
@@ -158,11 +159,18 @@ processes its timeout or admission removes it. During that interval a
 new call can receive `runtime_error:acs_async_capacity_exceeded` even
 though an older waiter's deadline has passed. Expired work never starts.
 
-The emitter timeout covers admission **and** the awaited evaluation.
-Its expiry yields `host_error:interceptor_timeout`. Caller cancellation
+A host deadline around `await control.intercept(...)` covers admission
+**and** the awaited evaluation; treat expiry as a fail-closed denial
+(for example `host_error:interceptor_timeout`). Caller cancellation
 propagates as cancellation. Neither cancels a running native call:
 capacity stays occupied until that call actually returns. A timed-out
 call's eventual verdict cannot authorize the abandoned action.
+
+For multi-agent remote policies, pass the trusted host `agent_id` to
+`await control.intercept(request, agent_id=...)` (or pin it once on
+`ActivatedPolicy.activate(..., agent_id=...)` / `AsyncAcsInterceptor(..., agent_id=...)`);
+untrusted request-supplied `agent` / `envelope.agent` fields are stripped
+before policy evaluation and routing.
 
 Use `async with` or `await control.aclose()`. Closing wakes queued
 waiters and rejects new calls with `runtime_error:acs_async_closed`, drains active
@@ -172,10 +180,8 @@ loop. An operation that never returns can prevent draining and interpreter
 exit indefinitely: the interpreter joins the executor's worker threads.
 Even `shutdown(wait=False)` cannot forcibly stop a running native callback.
 Do not create a replacement adapter per timeout: that would defeat the
-capacity bound. An adapter belongs to one event loop. A direct cross-loop
-call raises `AsyncAcsLoopMismatchError` (a `RuntimeError` subclass);
-through the emitter it produces a recorded `host_error:interceptor_failed`
-denial with that exception type as its message.
+capacity bound. An adapter belongs to one event loop. A cross-loop
+call raises `AsyncAcsLoopMismatchError` (a `RuntimeError` subclass).
 Prefer closing the adapter before the owning loop. If that loop has
 already closed, call `control.close()` synchronously, or await
 `control.aclose()` from a replacement loop. Both reject further work,

@@ -754,9 +754,12 @@ class StreamSession:
         """Validate and record an Agent Hooks 0.8 verdict for one span.
 
         ``verdict`` may be a :class:`HookVerdict`, a :class:`HookResponse`,
-        or a 0.8 verdict wire mapping. Any malformed, wrong-point, or
-        unserializable verdict settles the stream closed with
-        ``host_error:verdict_invalid`` and raises :class:`ValueError`.
+        a 0.8 verdict wire mapping, or a 0.8 ``{"verdict": ...}`` response
+        envelope mapping. Hosts are responsible for correlating the
+        originating evaluation point, task, and span offsets to this call.
+        Any malformed, wrong-point, or unserializable verdict settles the
+        stream closed with ``host_error:verdict_invalid`` and raises
+        :class:`ValueError`.
         """
         raw_json: str | None = None
         if isinstance(verdict, HookResponse):
@@ -768,7 +771,11 @@ class StreamSession:
                 raw_json = None
         elif isinstance(verdict, Mapping):
             try:
-                raw_json = json.dumps(verdict, allow_nan=False)
+                if "verdict" in verdict and "decision" not in verdict:
+                    unwrapped = HookVerdict.from_response_wire(verdict)
+                    raw_json = unwrapped.to_wire_json()
+                else:
+                    raw_json = json.dumps(verdict, allow_nan=False)
             except (TypeError, ValueError, RecursionError, RuntimeError):
                 raw_json = None
         else:

@@ -49,8 +49,8 @@ pub mod tool_projection;
 pub mod wire;
 
 // The engine's evaluation result types, re-exported for consumers that
-// want a single dependency. These describe `Runtime` and `StreamSession`
-// results; they are not a hook host API.
+// want a single dependency. These describe `Runtime` and
+// `ActivatedPolicy::evaluate` results; they are not a hook host API.
 pub use agent_hooks::{
     Decision, EnforcementMode, Evidence, InterceptionPoint, Transform, Verdict, Warning,
 };

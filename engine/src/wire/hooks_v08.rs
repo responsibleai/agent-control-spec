@@ -71,6 +71,21 @@ pub fn validate_agent_id(agent_id: Option<&str>) -> Result<(), HookBoundaryError
     Ok(())
 }
 
+/// Strips untrusted request-supplied `agent` and `envelope.agent` members
+/// and injects only the host-configured `agent_id` when present.
+pub(crate) fn apply_trusted_identity(
+    obj: &mut serde_json::Map<String, Value>,
+    agent_id: Option<&str>,
+) {
+    obj.remove("agent");
+    if let Some(Value::Object(envelope)) = obj.get_mut("envelope") {
+        envelope.remove("agent");
+    }
+    if let Some(id) = agent_id {
+        obj.insert("agent".to_string(), json!({ "id": id }));
+    }
+}
+
 /// Validates a policy-internal `$target` transform path with the authoritative
 /// Agent Hooks parser.
 pub fn validate_transform_path(path: &str) -> Result<(), String> {
@@ -177,14 +192,27 @@ where
         },
     };
 
+    if let Some(spec) = obj.get("spec") {
+        if spec.as_str() != Some(v08::SPEC_VERSION) {
+            return serialize_invalid_hook_request("request spec must be agent-hooks/0.8")
+                .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
+        }
+    }
+
     if let HookIdentity::StripAndInject(agent_id) = identity {
-        obj.remove("agent");
-        if let Some(Value::Object(envelope)) = obj.get_mut("envelope") {
-            envelope.remove("agent");
+        if obj.contains_key("spec") {
+            let mut wire_check = obj.clone();
+            apply_trusted_identity(&mut wire_check, None);
+            let serialized = serde_json::to_string(&Value::Object(wire_check))
+                .map_err(|e| HookBoundaryError::Serialization(e.to_string()))?;
+            if v08::validate_wire_json(point.metadata().schema_root, &serialized).is_err() {
+                return serialize_invalid_hook_request(
+                    "request does not match the point's Agent Hooks 0.8 schema",
+                )
+                .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
+            }
         }
-        if let Some(id) = agent_id {
-            obj.insert("agent".to_string(), json!({ "id": id }));
-        }
+        apply_trusted_identity(&mut obj, agent_id);
     }
 
     let result = evaluate(point, Value::Object(obj));

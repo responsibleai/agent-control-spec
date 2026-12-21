@@ -397,3 +397,90 @@ test("concurrent calls past the cap return acs_async_capacity_exceeded", async (
     ["deny", "runtime_error:acs_async_capacity_exceeded"],
   ]);
 });
+
+test("result_labels round-trip and invalid spec or 0.8 schema fails closed before dispatch", async () => {
+  let dispatched = 0;
+  const manifestPath = path.join(workdir, "ifc-and-v08-validation.yaml");
+  fs.writeFileSync(
+    manifestPath,
+    `agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  ifc:
+    type: custom
+    adapter: host
+intervention_points:
+  post_tool_call:
+    policy_target: "$.tool_result"
+    policy:
+      id: ifc
+  pre_model_call:
+    policy_target: "$.messages"
+    policy:
+      id: ifc
+`,
+    "utf8",
+  );
+  const acs = AcsInterceptor.fromPath(manifestPath, {
+    policyDispatcher: () => {
+      dispatched += 1;
+      return { decision: "allow", result_labels: ["pii", "internal"] };
+    },
+  });
+
+  const allowed = await acs.intercept(builder().postToolCall("c1", "read_db", {}, "ssn=123"));
+  assert.equal(dispatched, 1);
+  assert.equal(allowed.decision, "allow");
+  assert.deepEqual(allowed.result_labels, ["pii", "internal"]);
+
+  const v01 = await acs.intercept({
+    ...builder().postToolCall("c1", "read_db", {}, "x"),
+    spec: "agent-hooks/0.1",
+  });
+  assert.equal(v01.decision, "deny");
+  assert.equal(v01.reason, "runtime_error:request_invalid");
+
+  const badModel = await acs.intercept({
+    spec: "agent-hooks/0.8",
+    timestamp: "2026-01-01T00:00:00Z",
+    interception_point: "pre_model_call",
+    model: "string-not-object",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(badModel.decision, "deny");
+  assert.equal(badModel.reason, "runtime_error:request_invalid");
+  assert.equal(dispatched, 1);
+});
+
+test("StreamSession.recordVerdict accepts valid response extensions and settles on invalid extensions", () => {
+  const { StreamSession } = require("../dist/index.js");
+  const config = {
+    tracks: ["content"],
+    tasks: {
+      guard: {
+        source_type: "content",
+        tracks: ["content"],
+        chunk_size: 4,
+        overlap: 0,
+        fail_closed_on: ["deny"],
+      },
+    },
+  };
+  const ok = new StreamSession(config);
+  ok.append("content", "abcd");
+  ok.recordVerdict("guard", "content", 0, 4, {
+    verdict: { decision: "allow" },
+    extensions: { acme: { checked: true } },
+    future_field: true,
+  });
+  assert.equal(ok.advance("content"), 4);
+
+  const bad = new StreamSession(config);
+  bad.append("content", "abcd");
+  assert.throws(() =>
+    bad.recordVerdict("guard", "content", 0, 4, {
+      verdict: { decision: "allow" },
+      extensions: { BadKey: {} },
+    }),
+  );
+  assert.equal(bad.advance("content"), null);
+});

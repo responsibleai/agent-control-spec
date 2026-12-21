@@ -24,6 +24,7 @@ from agent_control_spec.hooks import (
     validate_agent_id,
 )
 from agent_control_spec.loading import (
+    AgentScopedAsyncPolicyEvaluator,
     AsyncPolicyEvaluator,
     ManagedPolicyUsageError,
     ManagedRuntime,
@@ -244,10 +245,15 @@ class AsyncAcsInterceptor:
                     "Remote policy is not READY; use async with AsyncAcsInterceptor(policy)"
                 )
         elif call_agent_id is not None:
-            raise ValueError(
-                "Per-call agent_id is only supported for managed remote policies; "
-                "configure agent_id on ActivatedPolicy for local policies"
-            )
+            if self._managed_agent_id is None:
+                raise ValueError(
+                    "Per-call agent_id is only supported for managed remote policies; "
+                    "configure agent_id on ActivatedPolicy for local policies"
+                )
+            if call_agent_id != self._managed_agent_id:
+                raise ValueError(
+                    "Per-call agent_id disagrees with local ActivatedPolicy agent_id"
+                )
         if not isinstance(context, Mapping):
             raise TypeError("context must be a mapping")
         if "interception_point" not in context:
@@ -382,9 +388,8 @@ class AsyncAcsInterceptor:
         envelope = captured.get("envelope")
         if isinstance(envelope, dict):
             envelope.pop("agent", None)
-        evaluate_for_agent = getattr(self._backend, "evaluate_for_agent", None)
-        if callable(evaluate_for_agent):
-            coro: Any = evaluate_for_agent(effective_agent_id, point, captured)
+        if isinstance(self._backend, AgentScopedAsyncPolicyEvaluator):
+            coro = self._backend.evaluate_for_agent(effective_agent_id, point, captured)
         else:
             if effective_agent_id is not None:
                 captured["agent"] = {"id": effective_agent_id}

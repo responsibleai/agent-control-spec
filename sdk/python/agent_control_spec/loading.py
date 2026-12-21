@@ -23,7 +23,7 @@ from typing import Protocol, TypeVar, runtime_checkable
 
 from agent_control_spec.hooks import HookVerdict
 
-MANAGED_ACTIVATION_API_VERSION = 1
+MANAGED_ACTIVATION_API_VERSION = 2
 _START_TIMEOUT = 240.0
 _CLOSE_TIMEOUT = 30.0
 _T = TypeVar("_T")
@@ -62,6 +62,18 @@ class AsyncPolicyEvaluator(Protocol):
 
     async def evaluate(
         self, point: str, context: Mapping[str, object]
+    ) -> PolicyEvaluation: ...
+
+
+@runtime_checkable
+class AgentScopedAsyncPolicyEvaluator(AsyncPolicyEvaluator, Protocol):
+    """Optional extension for multi-agent evaluators using trusted host identity."""
+
+    async def evaluate_for_agent(
+        self,
+        agent_id: str | None,
+        point: str,
+        context: Mapping[str, object],
     ) -> PolicyEvaluation: ...
 
 
@@ -410,7 +422,8 @@ def prepare_managed(
     ):
         raise RemotePolicyDependencyError(
             "Remote activation requires a matching "
-            "agent-control-spec-remote-policy with managed activation API 1"
+            f"agent-control-spec-remote-policy with managed activation API "
+            f"{MANAGED_ACTIVATION_API_VERSION}"
         ) from None
     from agent_control_spec_remote_policy.integration import RemotePolicyFileLoader
 

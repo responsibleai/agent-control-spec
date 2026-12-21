@@ -398,4 +398,30 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
         ),
         Err(HookBoundaryError::MissingPoint)
     ));
+
+    // Legacy 0.1 spec, unknown spec, schema-invalid 0.8 wire requests, and inexact numbers
+    // all fail closed with runtime_error:request_invalid before dispatching.
+    for invalid_wire in [
+        r#"{"spec":"agent-hooks/0.1","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
+        r#"{"spec":"agent-hooks/9.9","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_model_call","timestamp":"2026-01-01T00:00:00Z","model":"string-not-object","messages":[]}"#,
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":1.0000000000000000001}}}"#,
+    ] {
+        let prepared = parse_hook_request(invalid_wire, None).unwrap();
+        let response = evaluate_hook_request(
+            prepared,
+            HookIdentity::StripAndInject(None),
+            MissingPointBehavior::FailClosedDeny,
+            PointMismatchBehavior::FailClosedDeny,
+            |_, _| panic!("dispatcher must not run on invalid 0.8 request: {invalid_wire}"),
+        )
+        .unwrap();
+        let parsed: JsonValue = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["verdict"]["decision"], "deny", "{invalid_wire}");
+        assert_eq!(
+            parsed["verdict"]["reason"], "runtime_error:request_invalid",
+            "{invalid_wire}"
+        );
+    }
 }

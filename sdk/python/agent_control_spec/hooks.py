@@ -12,13 +12,15 @@ replacements (for example ``{"args": ...}`` at ``pre_tool_call`` or
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final
 
 AGENT_HOOKS_SPEC: Final[str] = "agent-hooks/0.8"
+_EXTENSION_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 class InterceptionPoint(str, Enum):
@@ -142,6 +144,36 @@ class Warning:
         )
 
 
+def _optional_str_tuple(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
+    value = data.get(key)
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise TypeError(f"{key} must be a sequence of strings")
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise TypeError(f"{key} entries must be strings")
+        items.append(item)
+    return tuple(items)
+
+
+def _validate_extensions(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    if "extensions" not in data or data["extensions"] is None:
+        return None
+    raw_ext = data["extensions"]
+    if not isinstance(raw_ext, Mapping):
+        raise TypeError("hook response 'extensions' must be a JSON object")
+    for key, value in raw_ext.items():
+        if not isinstance(key, str) or _EXTENSION_KEY_RE.match(key) is None:
+            raise ValueError(
+                f"hook response extension key {key!r} must match ^[a-z][a-z0-9_]*$"
+            )
+        if not isinstance(value, Mapping):
+            raise TypeError(f"hook response extension {key!r} must be a JSON object")
+    return _freeze_json_value(raw_ext)
+
+
 @dataclass(frozen=True, slots=True)
 class HookVerdict:
     """Final Agent Hooks 0.8 verdict object (the ``verdict`` member of a hook response)."""
@@ -153,6 +185,7 @@ class HookVerdict:
     warnings: tuple[Warning, ...] = ()
     evidence: Mapping[str, Any] | None = None
     approval: Mapping[str, Any] | None = None
+    result_labels: tuple[str, ...] = ()
     _raw_json: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -180,6 +213,16 @@ class HookVerdict:
             if not isinstance(self.evidence, Mapping):
                 raise ValueError("evidence must be a mapping")
             object.__setattr__(self, "evidence", _freeze_json_value(self.evidence))
+        if not isinstance(self.result_labels, Sequence) or isinstance(
+            self.result_labels, (str, bytes, bytearray)
+        ):
+            raise TypeError("result_labels must be a sequence of strings")
+        normalized_labels: list[str] = []
+        for label in self.result_labels:
+            if not isinstance(label, str):
+                raise TypeError("result_labels entries must be strings")
+            normalized_labels.append(label)
+        object.__setattr__(self, "result_labels", tuple(normalized_labels))
 
     @classmethod
     def allow(
@@ -189,6 +232,7 @@ class HookVerdict:
         message: str | None = None,
         warnings: tuple[Warning, ...] = (),
         evidence: Mapping[str, Any] | None = None,
+        result_labels: tuple[str, ...] = (),
     ) -> HookVerdict:
         return cls(
             decision=Decision.ALLOW,
@@ -196,6 +240,7 @@ class HookVerdict:
             message=message,
             warnings=warnings,
             evidence=evidence,
+            result_labels=result_labels,
         )
 
     @classmethod
@@ -207,6 +252,7 @@ class HookVerdict:
         warnings: tuple[Warning, ...] = (),
         evidence: Mapping[str, Any] | None = None,
         approval: Mapping[str, Any] | None = None,
+        result_labels: tuple[str, ...] = (),
     ) -> HookVerdict:
         if not isinstance(reason, str) or not reason:
             raise ValueError("deny verdict requires a non-empty reason")
@@ -217,6 +263,7 @@ class HookVerdict:
             warnings=warnings,
             evidence=evidence,
             approval=approval,
+            result_labels=result_labels,
         )
 
     def to_wire(self) -> dict[str, Any]:
@@ -234,6 +281,8 @@ class HookVerdict:
             wire["evidence"] = _thaw_json_value(self.evidence)
         if self.approval is not None:
             wire["approval"] = _thaw_json_value(self.approval)
+        if self.result_labels:
+            wire["result_labels"] = list(self.result_labels)
         return wire
 
     def to_wire_json(self) -> str:
@@ -280,6 +329,7 @@ class HookVerdict:
             warnings=warnings,
             evidence=_optional_mapping(data, "evidence"),
             approval=_optional_mapping(data, "approval"),
+            result_labels=_optional_str_tuple(data, "result_labels"),
         )
 
     @classmethod
@@ -293,9 +343,14 @@ class HookVerdict:
 
     @classmethod
     def from_response_wire(cls, data: Mapping[str, Any]) -> HookVerdict:
-        """Parse an Agent Hooks 0.8 ``{"verdict": ...}`` response dict."""
-        if not isinstance(data, Mapping) or set(data.keys()) != {"verdict"}:
-            raise ValueError("hook response must contain only a 'verdict' object")
+        """Parse an Agent Hooks 0.8 ``{"verdict": ...}`` response dict.
+
+        Optional ``extensions`` are validated against Agent Hooks 0.8 namespace
+        rules; unknown top-level response fields are ignored per §4.5.
+        """
+        if not isinstance(data, Mapping) or "verdict" not in data:
+            raise ValueError("hook response must contain a 'verdict' object")
+        _validate_extensions(data)
         verdict = data["verdict"]
         if not isinstance(verdict, Mapping):
             raise TypeError("hook response 'verdict' must be a JSON object")
@@ -305,14 +360,19 @@ class HookVerdict:
     def from_response_json(cls, raw: str) -> HookVerdict:
         """Parse a native Agent Hooks 0.8 ``{"verdict": ...}`` wire JSON string."""
         parsed = _loads_strict_json(raw)
-        if not isinstance(parsed, dict) or set(parsed.keys()) != {"verdict"}:
-            raise ValueError("hook response JSON must contain only a 'verdict' object")
+        if not isinstance(parsed, dict) or "verdict" not in parsed:
+            raise ValueError("hook response JSON must contain a 'verdict' object")
+        _validate_extensions(parsed)
         verdict_obj = parsed["verdict"]
         if not isinstance(verdict_obj, dict):
             raise TypeError("hook response 'verdict' must be a JSON object")
         verdict = cls.from_wire(verdict_obj)
         prefix = '{"verdict":'
-        if raw.startswith(prefix) and raw.endswith("}"):
+        if (
+            set(parsed.keys()) == {"verdict"}
+            and raw.startswith(prefix)
+            and raw.endswith("}")
+        ):
             return cls._with_verified_raw(verdict, raw[len(prefix) : -1])
         return verdict
 
@@ -322,14 +382,33 @@ class HookResponse:
     """Agent Hooks 0.8 hook response envelope (``{"verdict": ...}``)."""
 
     verdict: HookVerdict
+    extensions: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.extensions is not None:
+            validated = _validate_extensions({"extensions": self.extensions})
+            object.__setattr__(self, "extensions", validated)
 
     def to_wire(self) -> dict[str, Any]:
-        return self.verdict.to_response_wire()
+        wire = self.verdict.to_response_wire()
+        if self.extensions is not None:
+            wire["extensions"] = _thaw_json_value(self.extensions)
+        return wire
 
     @classmethod
     def from_wire(cls, data: Mapping[str, Any]) -> HookResponse:
-        return cls(verdict=HookVerdict.from_response_wire(data))
+        if not isinstance(data, Mapping) or "verdict" not in data:
+            raise ValueError("hook response must contain a 'verdict' object")
+        extensions = _validate_extensions(data)
+        verdict = data["verdict"]
+        if not isinstance(verdict, Mapping):
+            raise TypeError("hook response 'verdict' must be a JSON object")
+        return cls(verdict=HookVerdict.from_wire(verdict), extensions=extensions)
 
     @classmethod
     def from_json(cls, raw: str) -> HookResponse:
-        return cls(verdict=HookVerdict.from_response_json(raw))
+        parsed = _loads_strict_json(raw)
+        if not isinstance(parsed, dict) or "verdict" not in parsed:
+            raise ValueError("hook response JSON must contain a 'verdict' object")
+        extensions = _validate_extensions(parsed)
+        return cls(verdict=HookVerdict.from_response_json(raw), extensions=extensions)

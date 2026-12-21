@@ -141,6 +141,7 @@ class V08ContextBuilder:
         name: str = "tool",
         args: dict[str, Any] | None = None,
         value: Any = "ok",
+        is_error: bool = False,
     ) -> dict[str, Any]:
         return {
             "spec": "agent-hooks/0.8",
@@ -151,7 +152,7 @@ class V08ContextBuilder:
                 "name": name,
                 "args": {} if args is None else args,
             },
-            "tool_result": {"id": call_id, "status": "ok", "value": value},
+            "tool_result": {"value": value, "is_error": is_error},
         }
 
     def pre_model_call(
@@ -161,7 +162,7 @@ class V08ContextBuilder:
             "spec": "agent-hooks/0.8",
             "timestamp": self._TS,
             "interception_point": "pre_model_call",
-            "model": model_id,
+            "model": {"id": model_id},
             "messages": [{"role": "user", "content": "hi"}]
             if messages is None
             else messages,
@@ -179,7 +180,7 @@ class V08ContextBuilder:
             "spec": "agent-hooks/0.8",
             "timestamp": self._TS,
             "interception_point": "post_model_call",
-            "model": model_id,
+            "model": {"id": model_id},
             "response": {
                 "content": content,
                 "tool_calls": [] if tool_calls is None else tool_calls,

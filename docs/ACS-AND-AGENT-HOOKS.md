@@ -134,7 +134,7 @@ async def guarded_refund(call_id, order_id, amount):
             transformed = verdict
             effective["tool_call"] = {
                 **effective["tool_call"],
-                "args": copy.deepcopy(dict(verdict.transform["args"])),
+                "args": verdict.to_wire()["transform"]["args"],
             }
 
     if denied is not None:

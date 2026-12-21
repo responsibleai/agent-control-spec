@@ -185,8 +185,9 @@ There is at most one transform rule per point. It carries one replacement or
 multiple same-path redactions. Valid paths are preserved, including quoted keys
 and real nested members such as `$target.value`. A redact operation must target
 a string. Every effect path also passes the runtime's path parser independently
-of the smoke cases. All generated manifests read `$.target`, the agent-hooks value under
-evaluation. Lifecycle transforms are rejected.
+of the smoke cases. All generated manifests use the point-specific Agent Hooks 0.8
+`policy_target` selectors (for example `$.input`, `$.tool_call.args`,
+`$.output`, `$.messages`, `$.response`). Lifecycle transforms are rejected.
 
 The [Python SDK](../sdk/python/README.md) can activate these files or their
 in-memory equivalents. Agent-hooks hosts apply transforms and resolve approvals;
@@ -232,8 +233,10 @@ The guided `acs-generate init` designer was not ported. The distribution
 names so both generators can be installed side by side. For a user of the
 source generator, the behavior differs in these ways:
 
-- Manifests read the agent-hooks `$.target` shape. Saved plans using old model
-  request/response paths or assuming a scalar input/output target need updating.
+- Manifests read point-specific Agent Hooks 0.8 `policy_target` selectors
+  (`$.input`, `$.tool_call.args`, `$.output`, etc.) rather than legacy `$.target`.
+  Saved plans using old model request/response paths or assuming a scalar
+  input/output target need updating.
 - Effects on non-transform decisions, empty annotation `from` paths, undeclared
   explicit annotator bindings, and unsupported conditions are rejected. The source
   generator dropped some effects, defaulted empty paths, and accepted a wider set

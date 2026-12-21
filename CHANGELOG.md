@@ -19,21 +19,30 @@
   - **Python (`sdk/python/` + `sdk/remote-policy/python/` + `generator/`):**
     Removed the 0.1 `agent-hooks-sdk` runtime dependency. Exported typed 0.8
     wire contracts (`AGENT_HOOKS_SPEC`, `InterceptionPoint`, `Decision`,
-    `Warning`, `HookVerdict`, `HookResponse`) directly from
-    `agent_control_spec`, added optional trusted `agent_id` to
-    `AcsInterceptor`, `ActivatedPolicy`, and `AsyncAcsInterceptor` (including
-    trusted multi-agent routing and worker IPC propagation for remote
-    policies), migrated `StreamSession.record_verdict` to `record_verdict_v08`
-    (settling malformed/wrong-point verdicts as `host_error:verdict_invalid`),
-    and updated `generator` to emit 0.8 point-specific `policy_target`
-    selectors (`$.input`, `$.tool_call.args`, etc.).
+    `Warning`, `HookVerdict`, `HookResponse`, including `result_labels` for
+    information-flow control and §4.5 response `extensions` tolerance)
+    directly from `agent_control_spec`, bumped `MANAGED_ACTIVATION_API_VERSION`
+    to `2` with typed `AgentScopedAsyncPolicyEvaluator`, added optional trusted
+    `agent_id` to `AcsInterceptor`, `ActivatedPolicy`, and `AsyncAcsInterceptor`
+    (including trusted multi-agent routing and worker IPC propagation for
+    remote policies), migrated `StreamSession.record_verdict` to
+    `record_verdict_v08` (settling malformed/wrong-point verdicts as
+    `host_error:verdict_invalid`), updated `generator` to emit 0.8
+    point-specific `policy_target` selectors (`$.input`, `$.tool_call.args`,
+    etc.), and aligned `generator/pyproject.toml` to the matching core SDK
+    floor. Hosts now own per-call deadlines (e.g., `asyncio.wait_for`) and
+    multi-control composition records until an upstream Python 0.8 emitter
+    ships.
   - **Node (`sdk/node/`):** Removed the 0.1 `@responsibleai/agent-hooks`
     runtime dependency. Exported strict 0.8 TypeScript contracts
-    (`AGENT_HOOKS_SPEC`, `HookRequest`, `HookTransform`, `HookVerdict`,
-    `HookResponse`), validated native responses at runtime instead of blind
-    casts, rejected non-finite numbers (`NaN`/`Infinity`), added optional
-    trusted `agentId`, and migrated `StreamSession.recordVerdict` to
-    `record_verdict_v08`.
+    (`AGENT_HOOKS_SPEC`, `ModelInfo`, `ToolResult`, `HookRequest`,
+    `HookTransform`, `HookVerdict`, `HookResponse`, including `result_labels`
+    and §4.5 response `extensions`), validated native responses at runtime
+    instead of blind casts, rejected non-finite numbers (`NaN`/`Infinity`),
+    added optional trusted `agentId`, and migrated `StreamSession.recordVerdict`
+    to `record_verdict_v08`. Hosts own per-call deadlines (e.g.,
+    `Promise.race` with a fail-closed timeout) and multi-control composition
+    until an upstream Node 0.8 emitter ships.
   - **.NET (`sdk/dotnet/` + `sdk/ffi/`):** Already 0.8-only (see `.NET SDK
     0.5.0-beta.3`); `sdk/ffi` now shares the canonical `engine::wire` 0.8
     request/response helper.

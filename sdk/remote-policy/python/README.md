@@ -224,8 +224,10 @@ Injected credentials remain caller-owned, including after cleanup failure.
 
 ### Managed integration compatibility and release gate
 
-Managed activation requires `MANAGED_ACTIVATION_API_VERSION == 1` in both core
-and optional distributions. The optional managed export is lazy: ordinary package,
+Managed activation requires `MANAGED_ACTIVATION_API_VERSION == 2` in both core
+and optional distributions (bumped from 1 for Agent Hooks 0.8 `HookVerdict` and
+trusted `evaluate_for_agent` routing). The optional managed export is lazy:
+ordinary package,
 star, poller, auth, source, client and evaluator imports remain supported with an
 older core exposing the existing low-level APIs. `RemotePolicyFileLoader` is
 included in `__all__` only when the core has this capability. Explicit managed
@@ -239,8 +241,8 @@ Recognized invalid remote roots preserve the native error type with a safe
 `code=config; path=remote_policy` diagnostic, not configuration contents.
 
 The polling package requires the core release it is published with, which is the
-first release that carries capability 1. A core published earlier does not, so
-`0.4.0b1` metadata is not proof an archive has that capability. The release
+first release that carries capability 2. A core published earlier does not, so
+earlier metadata is not proof an archive has that capability. The release
 checklist is in [RELEASING.md](../../../RELEASING.md).
 
 ### Reusable credential interfaces

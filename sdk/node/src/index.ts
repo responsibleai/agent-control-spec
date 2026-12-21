@@ -135,16 +135,32 @@ export interface HookVerdict {
   readonly warnings?: readonly Warning[];
   readonly evidence?: Readonly<Record<string, unknown>>;
   readonly approval?: ApprovalOffer;
+  readonly result_labels?: readonly string[];
 }
 
 /** Agent Hooks 0.8 hook response envelope (`{ verdict: ... }`). */
 export interface HookResponse {
   readonly verdict: HookVerdict;
+  readonly extensions?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+}
+
+/** Agent Hooks 0.8 `Model` descriptor carried on model-call requests. */
+export interface ModelInfo {
+  readonly id: string;
+  readonly vendor?: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+}
+
+/** Agent Hooks 0.8 `ToolResult` descriptor carried on `post_tool_call`. */
+export interface ToolResult {
+  readonly value: unknown;
+  readonly is_error: boolean;
+  readonly duration_ms?: number;
 }
 
 /** Common fields shared by Agent Hooks 0.8 requests. */
 export interface HookRequestBase {
-  readonly spec?: typeof AGENT_HOOKS_SPEC | string;
+  readonly spec?: typeof AGENT_HOOKS_SPEC;
   readonly timestamp?: string;
   readonly interception_point: InterceptionPoint;
   readonly trace?: Readonly<Record<string, unknown>>;
@@ -164,7 +180,7 @@ export interface InputRequest extends HookRequestBase {
 
 export interface PreModelCallRequest extends HookRequestBase {
   readonly interception_point: "pre_model_call";
-  readonly model: string;
+  readonly model: ModelInfo;
   readonly messages: readonly unknown[];
   readonly tools?: readonly unknown[];
   readonly request_id?: string;
@@ -172,7 +188,7 @@ export interface PreModelCallRequest extends HookRequestBase {
 
 export interface PostModelCallRequest extends HookRequestBase {
   readonly interception_point: "post_model_call";
-  readonly model: string;
+  readonly model: ModelInfo;
   readonly response: Readonly<Record<string, unknown>>;
   readonly request_id?: string;
   readonly usage?: Readonly<Record<string, unknown>>;
@@ -186,7 +202,7 @@ export interface PreToolCallRequest extends HookRequestBase {
 export interface PostToolCallRequest extends HookRequestBase {
   readonly interception_point: "post_tool_call";
   readonly tool_call: Readonly<Record<string, unknown>>;
-  readonly tool_result: Readonly<Record<string, unknown>>;
+  readonly tool_result: ToolResult | Readonly<Record<string, unknown>>;
 }
 
 export interface OutputRequest extends HookRequestBase {
@@ -250,6 +266,25 @@ function serializeOptionalLimits(limits: Readonly<Limits> | undefined): string |
   return limits === undefined ? undefined : serializeJsonStrict(limits, "limits");
 }
 
+const EXTENSION_KEY_RE = /^[a-z][a-z0-9_]*$/;
+
+function validateResponseExtensions(envelope: Record<string, unknown>): void {
+  if (envelope.extensions === undefined) {
+    return;
+  }
+  if (!isPlainRecord(envelope.extensions)) {
+    throw new Error("native 0.8 response extensions must be an object");
+  }
+  for (const [key, value] of Object.entries(envelope.extensions)) {
+    if (!EXTENSION_KEY_RE.test(key)) {
+      throw new Error(`native 0.8 response extension key is invalid: ${key}`);
+    }
+    if (!isPlainRecord(value)) {
+      throw new Error(`native 0.8 response extension '${key}' must be an object`);
+    }
+  }
+}
+
 function parseHookResponse(wire: string): HookVerdict {
   let parsed: unknown;
   try {
@@ -257,13 +292,10 @@ function parseHookResponse(wire: string): HookVerdict {
   } catch (error) {
     throw new Error(`native 0.8 response did not parse: ${String(error)}`);
   }
-  if (
-    !isPlainRecord(parsed) ||
-    Object.keys(parsed).length !== 1 ||
-    !isPlainRecord(parsed.verdict)
-  ) {
-    throw new Error("native 0.8 response must contain only a verdict object");
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.verdict)) {
+    throw new Error("native 0.8 response must contain a verdict object");
   }
+  validateResponseExtensions(parsed);
   const raw = parsed.verdict;
   const decision = raw.decision;
   if (decision !== "allow" && decision !== "deny" && decision !== "transform") {
@@ -289,6 +321,16 @@ function parseHookResponse(wire: string): HookVerdict {
   }
   if (raw.evidence !== undefined && !isPlainRecord(raw.evidence)) {
     throw new Error("native 0.8 verdict.evidence must be an object");
+  }
+  if (raw.result_labels !== undefined) {
+    if (!Array.isArray(raw.result_labels)) {
+      throw new Error("native 0.8 verdict.result_labels must be an array");
+    }
+    for (const label of raw.result_labels) {
+      if (typeof label !== "string") {
+        throw new Error("native 0.8 verdict.result_labels entries must be strings");
+      }
+    }
   }
   if (raw.warnings !== undefined) {
     if (!Array.isArray(raw.warnings)) {
@@ -1390,7 +1432,10 @@ export class StreamSession {
   /**
    * Validate and record an Agent Hooks 0.8 verdict against the span
    * `[start, end)` of `sourceType`. Accepts either a {@link HookVerdict}
-   * or a {@link HookResponse} envelope. Any malformed, wrong-point, or
+   * or a {@link HookResponse} envelope (optional valid `extensions` and
+   * unknown top-level response fields are tolerated per §4.5). Hosts are
+   * responsible for correlating the originating evaluation point, task,
+   * and span offsets to this call. Any malformed, wrong-point, or
    * unserializable verdict settles the session closed with
    * `host_error:verdict_invalid` and throws.
    */
@@ -1405,13 +1450,15 @@ export class StreamSession {
     runeOffset(end, 'end');
     let wireJson: string | null = null;
     if (isPlainRecord(verdict)) {
-      const candidate =
-        "verdict" in verdict &&
-        Object.keys(verdict).length === 1 &&
-        isPlainRecord(verdict.verdict)
-          ? verdict.verdict
-          : verdict;
       try {
+        let candidate: unknown = verdict;
+        if ("verdict" in verdict && !("decision" in verdict)) {
+          validateResponseExtensions(verdict);
+          if (!isPlainRecord(verdict.verdict)) {
+            throw new Error("response verdict must be an object");
+          }
+          candidate = verdict.verdict;
+        }
         wireJson = serializeJsonStrict(candidate, "verdict");
       } catch {
         // Pass null so native record_verdict_v08 settles the session closed.

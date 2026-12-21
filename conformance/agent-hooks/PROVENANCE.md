@@ -56,7 +56,7 @@ It rewrites `REPORT.md` using the SDK version from `Cargo.lock`. Commit the
 regenerated report.
 
 The Agent Hooks 0.1 corpus and its CTK reference-host harness were removed
-when the Rust engine's public hook host API became 0.8-only. The Python and
-Node bindings still speak the 0.1 wire contract internally until upstream
-ships 0.8 runtimes for those languages. No vendored hook vectors cover them;
-`tests/conformance/` covers them instead.
+when all ACS SDKs (Rust, .NET, Python, optional remote-policy, and Node)
+became Agent Hooks 0.8 only, sharing the native `agent_hooks::v08` schema
+layer in `engine`. `tests/conformance/` covers cross-language ACS policy
+evaluation parity across all bindings.
