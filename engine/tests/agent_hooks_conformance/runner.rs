@@ -149,10 +149,8 @@ mod tests {
 
     #[tokio::test]
     async fn delivery_check_rejects_missing_records_without_interceptor_calls() {
-        let vector: Vector = serde_json::from_str(include_str!(
-            "../../../conformance/agent-hooks/0.8/vectors/AH-CTK-061-zero-interceptor.json"
-        ))
-        .unwrap();
+        let fixture = crate::read_vector_fixture("AH-CTK-061-zero-interceptor.json");
+        let vector: Vector = serde_json::from_str(&fixture).expect("parse vector");
         let emitter = HookEmitter::builder().build().unwrap();
         let run = harness::run(&emitter, &vector.scenario).await.unwrap();
         let error = check_delivery(&run.emitted_records, &[]).unwrap_err();

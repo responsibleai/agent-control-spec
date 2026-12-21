@@ -79,6 +79,48 @@ fn untimed_builder() -> HookEmitterBuilder {
 }
 
 #[tokio::test]
+async fn composed_policies_keep_distinct_audit_names() {
+    let normalize = activate(|_| {
+        Ok(json!({
+            "decision": "transform",
+            "transform": {"path": "$target.name", "value": "normalized"}
+        }))
+    });
+    let catalog = activate(|input| {
+        assert_eq!(input["policy_target"]["value"]["name"], "normalized");
+        Ok(json!({"decision": "deny", "reason": "not_in_catalog"}))
+    });
+    let builder = normalize
+        .register_named_hooks(untimed_builder(), None, "normalize")
+        .unwrap();
+    let emitter = catalog
+        .register_named_hooks(builder, None, "catalog")
+        .unwrap()
+        .build()
+        .unwrap();
+    let request = PreToolCallRequest::from_wire_json(TOOL_CALL).unwrap();
+
+    let outcome = emitter.emit(request).await;
+
+    assert!(!outcome.proceeds);
+    assert_eq!(outcome.verdict.reason.as_deref(), Some("not_in_catalog"));
+    assert_eq!(outcome.record.decided_by, Some(Some(1)));
+    let slots = outcome.record.verdicts.as_ref().unwrap();
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0].name.as_deref(), Some("normalize"));
+    assert_eq!(slots[1].name.as_deref(), Some("catalog"));
+}
+
+#[test]
+fn an_empty_audit_label_cannot_build_an_emitter() {
+    let policy = activate(|_| unreachable!("emitter must not be built"));
+    let builder = policy
+        .register_named_hooks(untimed_builder(), None, "")
+        .unwrap();
+    assert!(builder.build().is_err());
+}
+
+#[tokio::test]
 async fn typed_requests_use_only_host_identity_for_policy_decisions() {
     let policy = activate(|input| {
         let snapshot = &input["snapshot"];

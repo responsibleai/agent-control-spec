@@ -239,7 +239,7 @@ impl ActivatedPolicy {
         self.points.contains(&point)
     }
 
-    /// Registers this policy on an Agent Hooks 0.8 emitter builder.
+    /// Registers this policy as `acs` on an Agent Hooks 0.8 emitter builder.
     ///
     /// The binding shares the activation and evaluates at every point.
     /// Points absent from the manifest deny, so use [`Self::governs`] if
@@ -265,7 +265,22 @@ impl ActivatedPolicy {
         builder: agent_hooks::v08::HookEmitterBuilder,
         agent_id: Option<&str>,
     ) -> Result<agent_hooks::v08::HookEmitterBuilder, RuntimeError> {
-        crate::interceptor::register_hooks(self.clone(), builder, agent_id)
+        self.register_named_hooks(builder, agent_id, "acs")
+    }
+
+    /// Registers this policy with a host-chosen, payload-free audit label.
+    ///
+    /// The emitter records `name` in `verdicts[].name`. Use distinct labels
+    /// when composing policies. The emitter builder rejects labels that are
+    /// empty or longer than 128 UTF-8 bytes when built. Evaluation and
+    /// deadline handling are the same as for [`Self::register_hooks`].
+    pub fn register_named_hooks(
+        &self,
+        builder: agent_hooks::v08::HookEmitterBuilder,
+        agent_id: Option<&str>,
+        name: &str,
+    ) -> Result<agent_hooks::v08::HookEmitterBuilder, RuntimeError> {
+        crate::interceptor::register_hooks(self.clone(), builder, agent_id, name)
     }
 
     /// The runtime this policy version evaluates through, for a host

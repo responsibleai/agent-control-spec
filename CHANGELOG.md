@@ -16,7 +16,8 @@
   selector or fallback. Removed items:
   - `agent_control_spec::AcsInterceptor`
   - `ActivatedPolicy::interceptor()`
-  - the public `interceptor` module
+  - the public `interceptor` module (use `RuntimeError` instead of
+    `interceptor::EvaluationError`)
   - the `AgentContext` and `Interceptor` re-exports
 
   `Decision`, `EnforcementMode`, `Evidence`, `InterceptionPoint`, `Transform`,
@@ -26,7 +27,10 @@
   - Migration: replace `policy.interceptor()` registered on an
     `InterceptionEmitter` with
     `policy.register_hooks(HookEmitter::builder(), agent_id)?.build()?`, and
-    emit `agent_hooks::v08` requests.
+    emit `agent_hooks::v08` requests. If you used `AcsInterceptor::new(runtime)`,
+    activate the runtime first with `ActivatedPolicy::activate(runtime)?`.
+    Replace `with_name` with `policy.register_named_hooks(builder, agent_id, name)`
+    to keep distinct labels in `verdicts[].name`.
   - Rollback: pin the previous release, `agent-control-spec = "=0.4.0-beta.2"`,
     which still ships the 0.1 `AcsInterceptor`. Also pin the Agent Hooks 0.1
     `agent-hooks-sdk` it was built against and follow that release's README;
@@ -40,8 +44,11 @@
   (117 vectors from `responsibleai/agent-hooks` `79aa6d9`, tag
   `v-rust-0.8.0-beta.1`, MIT) under `conformance/agent-hooks/0.8/vectors/`.
   A repo-local port of the upstream 0.8 harness runs them in
-  `engine/tests/agent_hooks_conformance/`. Results: 113 passed, 0 failed,
-  and 4 skipped (`incremental_output`, `AH-CTK-110` to `AH-CTK-113`).
+  `engine/tests/agent_hooks_conformance/`. These vectors exercise the SDK
+  emitter with scripted interceptors, not ACS policy evaluation. Results:
+  113 passed, 0 failed, and 4 skipped (`incremental_output`, `AH-CTK-110` to
+  `AH-CTK-113`). A separate test exercises ACS policy evaluation through the
+  same emitter.
   The timeout, executor and evidence-cap record tests now drive
   `register_hooks` through the 0.8 emitter.
 

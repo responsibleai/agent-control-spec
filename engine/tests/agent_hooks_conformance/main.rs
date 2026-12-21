@@ -7,8 +7,8 @@
 //! (`sdk/rust/conformance` in responsibleai/agent-hooks at the commit recorded
 //! in `conformance/agent-hooks/PROVENANCE.md`). That crate is `publish = false`,
 //! so it is carried here as test code. The only changes are module wiring,
-//! vector paths, and replacing `futures_util::BoxFuture` with its std
-//! equivalent. Expectations are unchanged.
+//! workspace fixture loading, and replacing `futures_util::BoxFuture` with
+//! its std equivalent. Expectations are unchanged.
 //!
 //! The numbered vectors drive the published `agent-hooks-sdk` 0.8 emitter with
 //! scripted interceptors: they prove the emitter this engine registers on meets
@@ -16,6 +16,8 @@
 //! policy path (`ActivatedPolicy::register_hooks`) through the same emitter.
 
 mod assert;
+#[path = "../common/mod.rs"]
+mod common;
 mod declaration;
 mod harness;
 mod runner;
@@ -46,14 +48,17 @@ const EXPECTED_PASSED: usize = 113;
 const EXPECTED_SKIPS: [&str; 4] = ["AH-CTK-110", "AH-CTK-111", "AH-CTK-112", "AH-CTK-113"];
 
 fn conformance_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("conformance")
-        .join("agent-hooks")
+    common::repo_root().join("conformance").join("agent-hooks")
 }
 
 fn vectors_dir() -> PathBuf {
     conformance_dir().join("0.8").join("vectors")
+}
+
+fn read_vector_fixture(name: &str) -> String {
+    let path = vectors_dir().join(name);
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("read vector {}: {error}", path.display()))
 }
 
 /// What `PROVENANCE.md` records about the vendored corpus.
@@ -88,12 +93,8 @@ fn read_provenance() -> Provenance {
 /// The `agent-hooks-sdk` version the engine resolves, read from the
 /// workspace lock file so the report names the SDK the run used.
 fn agent_hooks_sdk_version() -> String {
-    let lock = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("Cargo.lock"),
-    )
-    .expect("read Cargo.lock");
+    let lock =
+        std::fs::read_to_string(common::repo_root().join("Cargo.lock")).expect("read Cargo.lock");
     let mut lines = lock.lines();
     while let Some(line) = lines.next() {
         if line.trim() == "name = \"agent-hooks-sdk\"" {
@@ -330,10 +331,8 @@ fn write_report(
 
 #[test]
 fn unknown_setup_or_expectation_is_not_a_capability_skip() {
-    let original: Value = serde_json::from_str(include_str!(
-        "../../../conformance/agent-hooks/0.8/vectors/AH-CTK-110-incremental-release-within-bound.json"
-    ))
-    .unwrap();
+    let fixture = read_vector_fixture("AH-CTK-110-incremental-release-within-bound.json");
+    let original: Value = serde_json::from_str(&fixture).expect("parse vector");
     for path in [
         "",
         "/expect",
@@ -357,10 +356,8 @@ fn unknown_setup_or_expectation_is_not_a_capability_skip() {
 
 #[tokio::test(start_paused = true)]
 async fn capped_buffer_preserves_sink_observations_on_every_loader() {
-    let mut fixture: Value = serde_json::from_str(include_str!(
-        "../../../conformance/agent-hooks/0.8/vectors/AH-CTK-140-declaration-max-buffered-at-bound.json"
-    ))
-    .unwrap();
+    let source = read_vector_fixture("AH-CTK-140-declaration-max-buffered-at-bound.json");
+    let mut fixture: Value = serde_json::from_str(&source).expect("parse vector");
     // Both required records have been evicted by shutdown. The expectations
     // must use actual sink deliveries while the SDK buffer retains only shutdown.
     fixture["host_declaration"]["configuration"]["records"]["max_buffered"] = 1.into();

@@ -17,6 +17,7 @@ pub(crate) fn register_hooks(
     policy: ActivatedPolicy,
     builder: HookEmitterBuilder,
     agent_id: Option<&str>,
+    name: &str,
 ) -> Result<HookEmitterBuilder, RuntimeError> {
     if agent_id.is_some_and(|id| id.trim().is_empty()) {
         return Err(RuntimeError::ManifestInvalid(
@@ -28,7 +29,7 @@ pub(crate) fn register_hooks(
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
 
     let options = BindingOptions {
-        name: Some("acs".into()),
+        name: Some(name.into()),
         ..BindingOptions::default()
     };
     Ok(builder.on_raw(None, options, move |call| {

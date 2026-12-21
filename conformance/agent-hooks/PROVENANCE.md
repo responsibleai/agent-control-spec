@@ -12,8 +12,8 @@ The harness modules in `engine/tests/agent_hooks_conformance/` (`assert`,
 `declaration`, `harness`, `runner`, `scripts` and `vector`) are ported from
 the same upstream commit's `sdk/rust/conformance/src/`. That crate is
 `publish = false`, so it cannot be a dependency. The port changes only module
-wiring, vector paths, and `futures_util::BoxFuture` (replaced with a std
-`Pin<Box<dyn Future>>`). No expectation was changed.
+wiring, workspace fixture loading, and `futures_util::BoxFuture` (replaced with
+a std `Pin<Box<dyn Future>>`). No expectation was changed.
 
 The upstream repository is MIT-licensed ("Copyright (c) Microsoft
 Corporation."), the same license and organisation as this repository.
@@ -50,8 +50,10 @@ Follow these steps:
 cargo test -p agent-control-spec --test agent_hooks_conformance
 ```
 
-The suite verifies the file count and digest. It rewrites `REPORT.md` using
-the SDK version from `Cargo.lock`. Commit the regenerated report.
+Run the suite from the repository checkout: the published crate does not
+include the workspace fixtures. The suite verifies the file count and digest.
+It rewrites `REPORT.md` using the SDK version from `Cargo.lock`. Commit the
+regenerated report.
 
 The Agent Hooks 0.1 corpus and its CTK reference-host harness were removed
 when the Rust engine's public hook host API became 0.8-only. The Python and

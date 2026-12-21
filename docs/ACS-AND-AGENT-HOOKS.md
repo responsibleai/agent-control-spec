@@ -126,7 +126,11 @@ Agent Hooks 0.8 only: it has no `AcsInterceptor`. Register a policy on an
 `ActivatedPolicy::register_hooks`, as the [README](../README.md#status)
 shows. With the `tokio` feature, that binding evaluates on a blocking worker,
 so the emitter's timeout can fire while it waits. Choose the 0.8 composition
-profile with `HookEmitterBuilder::with_composition_profile`.
+profile with `HookEmitterBuilder::with_composition_profile` and use
+`ActivatedPolicy::register_named_hooks` to give composed policies distinct
+audit labels. Each ACS binding sees every emitted point and denies points
+not covered by its manifest. Only share an emitter for points that every
+registered ACS policy governs.
 
 ## 4. Execute only after the combined decision permits it
 

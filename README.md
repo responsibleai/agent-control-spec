@@ -117,9 +117,13 @@ async fn guard_call(
 ```
 
 Use the returned tool call, not the original: it has any arguments the emitter
-replaced. Bind `pre_tool_call` in the manifest (for example, target
-`$snap.tool_call.args`). Unconfigured points deny; use `policy.governs(point)`
-if the host intentionally emits only for configured points. Before migrating
+replaced. The policy's audit label is `acs` by default. When composing
+policies, use `register_named_hooks(builder, agent_id, name)` to give each
+binding a distinct, payload-free label in `verdicts[].name`. The label is
+separate from the agent identity. Bind `pre_tool_call` in the manifest (for
+example, target `$snap.tool_call.args`). Unconfigured points deny; use
+`policy.governs(point)` with `agent_control_spec::InterceptionPoint` if the host
+intentionally emits only for configured points. Before migrating
 a legacy manifest, check its selectors against the 0.8 request shape. For
 example, 0.8 uses `$snap.messages` at `pre_model_call` and `$snap.response` at
 `post_model_call`. Neither `session` nor `sequence` is a standard 0.8 request
