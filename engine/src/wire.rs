@@ -26,7 +26,11 @@ mod hooks_v08;
 pub(crate) use hooks_v08::deny_hook_response;
 #[cfg(feature = "streaming")]
 pub(crate) use hooks_v08::stream_verdict_decision;
-pub use hooks_v08::{serialize_hook_response, serialize_invalid_hook_request};
+pub use hooks_v08::{
+    evaluate_hook_request, parse_hook_request, serialize_hook_response,
+    serialize_invalid_hook_request, validate_agent_id, validate_transform_path, HookBoundaryError,
+    HookIdentity, MissingPointBehavior, PointMismatchBehavior, PreparedHookRequest,
+};
 
 #[cfg(feature = "streaming")]
 use crate::stream_session::{

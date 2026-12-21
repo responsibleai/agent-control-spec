@@ -8,22 +8,27 @@ Python exception; nothing silently no-ops."""
 from __future__ import annotations
 
 import pytest
-from agent_control_spec import StreamSession
-from agent_hooks import Decision, Transform, Verdict
+from agent_control_spec import Decision, HookResponse, HookVerdict, StreamSession
 
 
-def _allow() -> Verdict:
-    return Verdict(decision=Decision.ALLOW)
+def _allow() -> HookVerdict:
+    return HookVerdict.allow()
 
 
-def _deny() -> Verdict:
-    return Verdict(decision=Decision.DENY, reason="blocked_by_policy")
+def _deny() -> HookVerdict:
+    return HookVerdict.deny(reason="blocked_by_policy")
 
 
-def _transform() -> Verdict:
-    return Verdict(
+def _transform() -> HookVerdict:
+    return HookVerdict(
         decision=Decision.TRANSFORM,
-        transform=Transform(path="$target.content", value="[redacted]"),
+        transform={
+            "response": {
+                "content": "[redacted]",
+                "tool_calls": [],
+                "finish_reason": "stop",
+            }
+        },
     )
 
 
@@ -316,6 +321,70 @@ def test_a_malformed_verdict_fails_the_stream_closed_without_clearing():
         session.record_verdict("pii", "model_generated", 0, 7, malformed_wire)
     assert session.is_ended is True
     assert session.end_reason["kind"] == "failed"
+    assert session.end_reason["reason"] == "host_error:verdict_invalid"
+
+
+@pytest.mark.parametrize(
+    "bad_verdict",
+    [
+        "not-a-verdict",
+        {"decision": "transform", "transform": {"input": {"content": "wrong point"}}},
+        {"decision": "transform", "transform": {"path": "$target", "value": "legacy"}},
+        {"decision": "allow", "warnings": [{"reason": "runtime_error:forged"}]},
+        {"decision": "allow", "not_json": float("nan")},
+    ],
+)
+def test_wrong_point_or_unserializable_verdict_settles_session_closed(bad_verdict):
+    session = StreamSession(response_tasks=["pii"])
+    session.observe_text("model_generated", "content")
+    with pytest.raises(ValueError):
+        session.record_verdict("pii", "model_generated", 0, 7, bad_verdict)
+    assert session.is_ended is True
+    assert session.safe_offset("response") is None
+    assert session.end_reason == {
+        "kind": "failed",
+        "reason": "host_error:verdict_invalid",
+        "message": session.end_reason["message"],
+    }
+
+
+def test_record_verdict_accepts_a_hook_response_envelope():
+    session = StreamSession(response_tasks=["pii"])
+    session.observe_text("model_generated", "hello")
+    session.record_verdict(
+        "pii", "model_generated", 0, 5, HookResponse(verdict=_allow())
+    )
+    assert session.advance("response") == 5
+    assert session.finish()["is_clean"] is True
+
+
+def test_record_verdict_settles_closed_on_recursion_error_and_respects_replace():
+    import dataclasses
+
+    nested: dict[str, object] = {"decision": "allow"}
+    cur: dict[str, object] = nested
+    for _ in range(1500):
+        nxt: dict[str, object] = {}
+        cur["x"] = nxt
+        cur = nxt
+    session = StreamSession(response_tasks=["pii"])
+    session.observe_text("model_generated", "hello")
+    with pytest.raises(ValueError):
+        session.record_verdict("pii", "model_generated", 0, 5, nested)
+    assert session.is_ended is True
+    assert session.safe_offset("response") is None
+    assert session.end_reason["reason"] == "host_error:verdict_invalid"
+
+    # dataclasses.replace on a native ALLOW verdict must never leak stale allow JSON.
+    native_allow = HookVerdict.from_response_json('{"verdict":{"decision":"allow"}}')
+    overridden = dataclasses.replace(
+        native_allow, decision=Decision.DENY, reason="host_override"
+    )
+    session2 = StreamSession(response_tasks=["pii"])
+    session2.observe_text("model_generated", "hello")
+    session2.record_verdict("pii", "model_generated", 0, 5, overridden)
+    assert session2.safe_offset("response") is None
+    assert session2.end_reason["kind"] == "denied"
 
 
 # ---------------------------------------------------------------------

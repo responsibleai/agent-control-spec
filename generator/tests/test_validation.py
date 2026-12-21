@@ -18,8 +18,7 @@ from agent_control_spec_generator.validation import (
     dump_manifest_yaml,
 )
 from agent_control_spec_generator.vocabulary import manifest_version
-from agent_hooks import AgentContextBuilder
-from conftest import PROSE, minimal_plan
+from conftest import PROSE, V08ContextBuilder, minimal_plan
 
 
 def generate(plan: dict, tmp_path):
@@ -87,7 +86,7 @@ def test_the_silent_fail_open_is_real_without_the_check():
             },
             "intervention_points": {
                 "output": {
-                    "policy_target": "$.target",
+                    "policy_target": "$.output",
                     "policy_target_kind": "assistant_output",
                     "policy": {"id": "p", "query": "data.faildemo.verdict"},
                 }
@@ -107,12 +106,7 @@ def test_the_silent_fail_open_is_real_without_the_check():
         manifest, {"p": {"modules": {"p.rego": module}}}
     )
 
-    verdict = policy.evaluate(
-        "output",
-        AgentContextBuilder(agent_id="a", framework="t", session_id="s").output(
-            content="secret"
-        ),
-    )
+    verdict = policy.evaluate("output", V08ContextBuilder().output(content="secret"))
     assert verdict.decision.value == "allow"
     assert not (verdict.reason or "").startswith("runtime_error:")
 
@@ -349,7 +343,7 @@ def test_a_valid_regex_in_a_rule_condition_is_accepted_and_fires(tmp_path):
     )
 
     policy = ActivatedPolicy.activate(str(tmp_path / "out" / "manifest.yaml"))
-    context = AgentContextBuilder(agent_id="a", framework="t", session_id="s")
+    context = V08ContextBuilder()
     verdict = policy.evaluate("input", context.input(content="my key is sk-AbC123"))
     assert (verdict.decision.value, verdict.reason) == ("deny", "secret_in_prompt")
     assert result.slug

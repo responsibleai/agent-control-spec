@@ -85,13 +85,13 @@ with time enabled. If you disable the default features on ACS, also enable
 agent-hooks-sdk = { version = "=0.8.0-beta.1", features = ["v08"] }
 ```
 
-**The Rust engine's hook host API is Agent Hooks 0.8 only.** The typed
-emitter writes `spec: "agent-hooks/0.8"`. ACS has no wire-version setting,
-no 0.1 interceptor (`AcsInterceptor` and `ActivatedPolicy::interceptor` were
-removed), and no fallback. To stay on Agent Hooks 0.1 in Rust, pin the
-previous ACS release. The Python and Node packages remain on Agent Hooks 0.1
-until upstream ships 0.8 runtimes for those languages. Register the policy
-with the 0.8 emitter:
+**All ACS SDKs (Rust, .NET, Python, optional remote-policy, and Node) are
+Agent Hooks 0.8 only.** Every SDK speaks `spec: "agent-hooks/0.8"` with
+whole-member transform projection, strict 0.8 JSON number validation, and
+host-configured trusted agent identity. ACS has no wire-version selector
+and no 0.1 fallback. To stay on Agent Hooks 0.1, pin the previous ACS
+release (`0.4.0-beta.2` and its matching 0.1 Agent Hooks package). In Rust,
+register the policy with the 0.8 emitter:
 
 ```rust
 use agent_control_spec::ActivatedPolicy;

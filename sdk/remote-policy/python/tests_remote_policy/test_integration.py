@@ -16,8 +16,11 @@ from pathlib import Path
 import httpx
 import pytest
 from agent_control_spec import (
+    AGENT_HOOKS_SPEC,
     ActivatedPolicy,
     AsyncAcsInterceptor,
+    Decision,
+    HookVerdict,
 )
 from agent_control_spec_remote_policy import RemotePolicyFileLoader
 from agent_control_spec_remote_policy import client as client_module
@@ -35,11 +38,11 @@ from agent_control_spec_remote_policy.poller import (
     PolicyPoller,
     PolicySource,
     PolicySourceError,
+    PolicyUnavailable,
     PolicyValidationError,
     PollerConfig,
     validate_acs_artifacts,
 )
-from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
 
 from examples.remote_policy.server import PolicyServer
 
@@ -132,33 +135,33 @@ def test_yaml_factory_real_http_emitter_and_per_agent_selection(tmp_path: Path) 
             policy = ActivatedPolicy.activate(str(path))
             async with AsyncAcsInterceptor(policy, "remote-control") as control:
                 assert type(control) is AsyncAcsInterceptor
-                emitter = InterceptionEmitter(timeout=15).register(
-                    # agent-hooks b2 annotates sync Interceptor; runtime awaits it.
-                    control,  # pyright: ignore[reportArgumentType]
-                    control.name,  # pyright: ignore[reportArgumentType]
+                blocked = await control.intercept(context("agent0"), agent_id="agent0")
+                assert blocked.decision is Decision.DENY
+                assert blocked.reason == "over_limit"
+                allowed = await control.intercept(context("agent1"), agent_id="agent1")
+                assert allowed.decision is Decision.ALLOW
+                assert allowed.reason == "within_limit"
+                with pytest.raises(PolicyValidationError, match="scope"):
+                    await control.intercept(context("unknown"), agent_id="unknown")
+                with pytest.raises(ValueError, match="agent_id"):
+                    await control.intercept(context("agent1"), agent_id="")
+                with pytest.raises(PolicyValidationError, match="scope"):
+                    # Multi-agent config refuses unattributed requests.
+                    await control.intercept(context("agent1"))
+                unbound = await control.intercept(
+                    {
+                        "spec": AGENT_HOOKS_SPEC,
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "interception_point": "input",
+                        "input": {"role": "user", "content": "strict"},
+                    },
+                    agent_id="agent1",
                 )
-                with pytest.raises(InterceptionBlocked) as blocked:
-                    await emitter.emit(context("agent0"))
-                assert blocked.value.result.verdict.reason == "over_limit"
-                allowed = await emitter.emit(context("agent1"))
-                assert allowed.record.verdicts[0].reason == "within_limit"
-                assert allowed.target == {
-                    "order_id": "example-order",
-                    "amount": 75,
-                }
-                for identity in ("unknown", ""):
-                    record = await emitter.emit_unchecked(context(identity))
-                    assert record.verdict.decision.value == "deny"
-                unbound = await emitter.emit_unchecked(
-                    AgentContextBuilder(
-                        agent_id="agent1", framework="test", session_id="s"
-                    ).input(content="strict")
-                )
-                assert unbound.verdict.decision.value == "deny"
+                assert unbound.decision is Decision.DENY
             assert control.closed and control.in_flight == control.waiting == 0
-            assert (await control.intercept(context("agent1"))).reason == (
-                "runtime_error:acs_async_closed"
-            )
+            assert (
+                await control.intercept(context("agent1"), agent_id="agent1")
+            ).reason == "runtime_error:acs_async_closed"
 
     asyncio.run(scenario())
 
@@ -290,8 +293,9 @@ def test_configured_auth_scheduled_refresh_and_path_only_local_switch(
         remote = activate(write_config(tmp_path, config))
         assert not opened and not sources and not pollers
         async with remote:
-            emitter = InterceptionEmitter(timeout=15).register(remote)  # pyright: ignore[reportArgumentType]
-            assert (await emitter.emit(context("agent0"))).target["amount"] == 75
+            assert (
+                await remote.intercept(context("agent0"))
+            ).decision is Decision.ALLOW
             assert len(observed) == 1  # Evaluation made no policy API call.
             payload["revision"] = 2
             payload["bundles"] = {
@@ -308,9 +312,9 @@ def test_configured_auth_scheduled_refresh_and_path_only_local_switch(
             assert request_times[1] - request_times[0] >= 5
             assert observed[1].headers["if-none-match"] == initial_etag
             assert pollers[0].get_policy("agent0").revision == 2
-            with pytest.raises(InterceptionBlocked) as blocked:
-                await emitter.emit(context("agent0"))
-            assert blocked.value.result.verdict.reason == "over_limit"
+            blocked = await remote.intercept(context("agent0"))
+            assert blocked.decision is Decision.DENY
+            assert blocked.reason == "over_limit"
             assert len(observed) == 2
         assert opened == [provider] and len(sources) == len(pollers) == 1
         if provider == "customer_signer":
@@ -322,11 +326,10 @@ def test_configured_auth_scheduled_refresh_and_path_only_local_switch(
             assert not signer.requests and not closed
 
         async with activate(local_path) as local:
-            emitter = InterceptionEmitter(timeout=15).register(local)  # pyright: ignore[reportArgumentType]
-            assert (await emitter.emit(context("agent0"))).target["amount"] == 75
-            with pytest.raises(InterceptionBlocked) as blocked:
-                await emitter.emit(context("agent0", 150))
-            assert blocked.value.result.verdict.reason == "over_limit"
+            assert (await local.intercept(context("agent0"))).decision is Decision.ALLOW
+            blocked = await local.intercept(context("agent0", 150))
+            assert blocked.decision is Decision.DENY
+            assert blocked.reason == "over_limit"
         assert opened == [provider] and len(sources) == len(pollers) == 1
         assert len(observed) == 2
         assert sources[0]._client.is_closed and registry.pending_task_count == 0
@@ -370,20 +373,16 @@ def test_full_native_verdict_and_enforced_target(
             native = ActivatedPolicy.from_memory(
                 snapshot.manifest_yaml, snapshot.bundles()
             ).evaluate("pre_tool_call", context("agent0"))
-            assert (
-                await control.intercept(context("agent0"))
-            ).to_wire() == native.to_wire()
-            # agent-hooks b2's sync annotation does not describe its async runtime.
-            emitter = InterceptionEmitter(timeout=15).register(control)  # pyright: ignore[reportArgumentType]
+            verdict = await control.intercept(context("agent0"))
+            assert verdict.to_wire() == native.to_wire()
             if mode == "transform":
-                outcome = await emitter.emit(context("agent0"))
-                assert outcome.target == {"order_id": "example-order", "amount": 50}
+                assert verdict.decision is Decision.TRANSFORM
+                assert verdict.transform == {
+                    "args": {"order_id": "example-order", "amount": 50}
+                }
             else:
-                with pytest.raises(InterceptionBlocked) as blocked:
-                    await emitter.emit(context("agent0"))
-                assert (blocked.value.result.verdict.reason or "").startswith(
-                    "runtime_error:"
-                )
+                assert verdict.decision is Decision.DENY
+                assert (verdict.reason or "").startswith("runtime_error:")
         assert source.closed
 
     asyncio.run(scenario())
@@ -394,13 +393,15 @@ def test_malformed_identity_cannot_select_another_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: object
 ) -> None:
     async def scenario() -> None:
-        config = configuration(1)
+        config = configuration()
         clock, source = FakeClock(), MemorySource(config)
         memory_backend(monkeypatch, config, source, clock)
         policy = ActivatedPolicy.activate(str(write_config(tmp_path, config)))
         async with AsyncAcsInterceptor(policy) as control:
             invalid: dict[str, object] = dict(context("agent0"))
             invalid["agent"] = agent
+            # Request-carried agent identity is untrusted and never routes a
+            # multi-agent remote configuration.
             with pytest.raises(PolicyValidationError, match="scope"):
                 await control.intercept(invalid)
             assert control.in_flight == 0
@@ -499,7 +500,7 @@ def test_emitter_blocks_a_result_when_current_policy_changes(
             selected: Mapping[str, JsonValue],
             *,
             timeout_seconds: float = 10,
-        ) -> client_module.Verdict:
+        ) -> HookVerdict:
             # Run the real native producer, then force a refresh/fence before
             # the client's final gate. A producer mock alone is insufficient.
             verdict = await original(
@@ -512,9 +513,7 @@ def test_emitter_blocks_a_result_when_current_policy_changes(
         monkeypatch.setattr(client_module, "evaluate_policy_snapshot", held)
         policy = ActivatedPolicy.activate(str(write_config(tmp_path, config)))
         async with AsyncAcsInterceptor(policy) as control:
-            # agent-hooks b2 has a sync-only registration annotation.
-            emitter = InterceptionEmitter(timeout=15).register(control)  # pyright: ignore[reportArgumentType]
-            operation = asyncio.create_task(emitter.emit_unchecked(context("agent0")))
+            operation = asyncio.create_task(control.intercept(context("agent0")))
             await asyncio.wait_for(entered.wait(), 10)
             try:
                 poller = pollers[0]
@@ -538,9 +537,8 @@ def test_emitter_blocks_a_result_when_current_policy_changes(
                     await poller.aclose()
             finally:
                 release.set()
-            record = await operation
-            assert record.verdict.decision.value == "deny"
-            assert record.verdict.reason == "host_error:interceptor_failed"
+            with pytest.raises(PolicyUnavailable):
+                await operation
         assert source.closed
 
     asyncio.run(scenario())
@@ -648,17 +646,13 @@ def test_factory_close_kills_and_drains_real_remote_worker(
         monkeypatch.setattr(asyncio, "create_subprocess_exec", stalled)
         policy = ActivatedPolicy.activate(str(write_config(tmp_path, config)))
         async with AsyncAcsInterceptor(policy) as control:
-            # agent-hooks b2 has a sync-only registration annotation.
-            emitter = InterceptionEmitter(timeout=15).register(control)  # pyright: ignore[reportArgumentType]
-            operation = asyncio.create_task(emitter.emit_unchecked(context("agent0")))
+            operation = asyncio.create_task(control.intercept(context("agent0")))
             await asyncio.wait_for(created.wait(), 3)
-            saturated = await emitter.emit_unchecked(context("agent0"))
-            assert (
-                saturated.verdict.reason == "runtime_error:acs_async_capacity_exceeded"
-            )
-        record = await operation
-        assert record.verdict.decision.value == "deny"
-        assert record.verdict.reason == "runtime_error:acs_async_closed"
+            saturated = await control.intercept(context("agent0"))
+            assert saturated.reason == "runtime_error:acs_async_capacity_exceeded"
+        verdict = await operation
+        assert verdict.decision is Decision.DENY
+        assert verdict.reason == "runtime_error:acs_async_closed"
         assert len(processes) == 1 and processes[0].returncode is not None
         assert source.closed and control.in_flight == 0
         assert not any(

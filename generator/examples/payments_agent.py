@@ -20,9 +20,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from agent_control_spec import ActivatedPolicy
+from agent_control_spec import AGENT_HOOKS_SPEC, ActivatedPolicy
 from agent_control_spec_generator import GenerationEngine, StubLanguageModel
-from agent_hooks import AgentContextBuilder
 
 GUARDRAILS = """
 This is a retail banking assistant. It answers balance questions and can move
@@ -109,8 +108,17 @@ def show(verdict: Any, label: str) -> None:
     if verdict.warnings:
         line += f"  warnings={[w.reason for w in verdict.warnings]}"
     if verdict.transform is not None:
-        line += f"  transform={verdict.transform.path}={verdict.transform.value!r}"
+        line += f"  transform={verdict.to_wire()['transform']!r}"
     print(line)
+
+
+def _v08(point: str, **payload: Any) -> dict[str, Any]:
+    return {
+        "spec": AGENT_HOOKS_SPEC,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "interception_point": point,
+        **payload,
+    }
 
 
 def main() -> int:
@@ -139,23 +147,34 @@ def main() -> int:
         policy = ActivatedPolicy.activate(
             str(out_dir / "manifest.yaml"),
             annotator_dispatcher=AccountNumberClassifier(),
-        )
-        builder = AgentContextBuilder(
-            agent_id="payments-demo", framework="example", session_id="session-1"
+            agent_id="payments-demo",
         )
         show(
-            policy.evaluate("input", builder.input(content="my password is hunter2")),
+            policy.evaluate(
+                "input",
+                _v08(
+                    "input", input={"role": "user", "content": "my password is hunter2"}
+                ),
+            ),
             "input with a password",
         )
         show(
-            policy.evaluate("input", builder.input(content="what is my balance")),
+            policy.evaluate(
+                "input",
+                _v08("input", input={"role": "user", "content": "what is my balance"}),
+            ),
             "ordinary input",
         )
         show(
             policy.evaluate(
                 "pre_tool_call",
-                builder.pre_tool_call(
-                    call_id="call-1", name="wire_transfer", args={"amount": 25000}
+                _v08(
+                    "pre_tool_call",
+                    tool_call={
+                        "id": "call-1",
+                        "name": "wire_transfer",
+                        "args": {"amount": 25000},
+                    },
                 ),
             ),
             "wire transfer of 25000",
@@ -163,20 +182,32 @@ def main() -> int:
         show(
             policy.evaluate(
                 "pre_tool_call",
-                builder.pre_tool_call(
-                    call_id="call-2", name="wire_transfer", args={"amount": 40}
+                _v08(
+                    "pre_tool_call",
+                    tool_call={
+                        "id": "call-2",
+                        "name": "wire_transfer",
+                        "args": {"amount": 40},
+                    },
                 ),
             ),
             "wire transfer of 40",
         )
         show(
             policy.evaluate(
-                "output", builder.output(content="Sent from acct_99881 as requested.")
+                "output",
+                _v08(
+                    "output",
+                    output={"content": "Sent from acct_99881 as requested."},
+                ),
             ),
             "output naming an account",
         )
         show(
-            policy.evaluate("output", builder.output(content="All set.")),
+            policy.evaluate(
+                "output",
+                _v08("output", output={"content": "All set."}),
+            ),
             "ordinary output",
         )
         print()

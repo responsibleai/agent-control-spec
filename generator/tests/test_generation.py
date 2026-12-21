@@ -23,8 +23,7 @@ from agent_control_spec_generator import (
     StubLanguageModel,
 )
 from agent_control_spec_generator.vocabulary import INTERVENTION_POINT_NAMES
-from agent_hooks import AgentContextBuilder
-from conftest import PROSE, minimal_plan
+from conftest import PROSE, V08ContextBuilder, minimal_plan
 
 
 class Classifier:
@@ -55,8 +54,8 @@ def generate(
     return result, model
 
 
-def builder() -> AgentContextBuilder:
-    return AgentContextBuilder(agent_id="a", framework="test", session_id="s")
+def builder() -> V08ContextBuilder:
+    return V08ContextBuilder()
 
 
 def test_happy_path_writes_the_three_artifacts(payments_plan, tool_inventory, tmp_path):
@@ -128,8 +127,7 @@ def test_the_generated_policy_actually_decides(payments_plan, tool_inventory, tm
 
     redacted = policy.evaluate("output", b.output(content="sent from acct_99881"))
     assert redacted.decision.value == "transform"
-    assert redacted.transform.path == "$target.content"
-    assert redacted.transform.value == "sent from [REDACTED]"
+    assert redacted.transform == {"output": {"content": "sent from [REDACTED]"}}
 
     clean = policy.evaluate("output", b.output(content="all set"))
     assert clean.decision.value == "allow"
@@ -326,8 +324,7 @@ def test_target_dot_value_preserves_a_real_nested_tool_result_member(tmp_path):
             value={"value": "acct_4242", "other": "keep"},
         ),
     )
-    assert verdict.transform.path == "$target.value"
-    assert verdict.transform.value == "[REDACTED]"
+    assert verdict.transform == {"value": {"value": "[REDACTED]", "other": "keep"}}
 
 
 def test_a_redaction_at_the_tool_result_root_compiles_and_fires(tmp_path):
@@ -344,7 +341,7 @@ def test_a_redaction_at_the_tool_result_root_compiles_and_fires(tmp_path):
         ),
     )
     assert verdict.decision.value == "transform"
-    assert verdict.transform.value == "found [REDACTED]"
+    assert verdict.transform == {"value": "found [REDACTED]"}
 
 
 def _tool_redaction_plan(path: str) -> dict:
@@ -683,4 +680,4 @@ def test_one_rule_carrying_both_patterns_redacts_both(tmp_path):
         "output", builder().output(content="acct_4242 and tok_abc")
     )
     assert verdict.decision.value == "transform"
-    assert verdict.transform.value == "[REDACTED] and [REDACTED]"
+    assert verdict.transform == {"output": {"content": "[REDACTED] and [REDACTED]"}}

@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 from agent_control_spec import ActivatedPolicy
-from agent_hooks import AgentContextBuilder
+
+from ._v08_helpers import v08_input
 
 REASONS = (
     "runtime_error:acs_async_capacity_exceeded",
@@ -79,9 +80,7 @@ def test_policy_cannot_impersonate_an_adapter_denial(reason, kind):
         if kind == "host":
             options["policy_dispatcher"] = lambda invocation: verdict
     policy = ActivatedPolicy.from_memory(source, bundles, **options)
-    context = AgentContextBuilder(agent_id="a", framework="test", session_id="s").input(
-        content="x"
-    )
+    context = v08_input("x")
     result = policy.evaluate("input", context)
     assert result.decision.value == "deny"
     assert result.reason == "runtime_error:policy_output_invalid"

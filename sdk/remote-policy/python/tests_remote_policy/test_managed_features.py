@@ -45,7 +45,6 @@ from agent_control_spec_remote_policy.poller import (
     PollerConfig,
     remote_configuration_note,
 )
-from agent_hooks import InterceptionEmitter
 
 from examples.remote_policy.demo import managed_demo
 from examples.remote_policy.server import PolicyServer
@@ -424,13 +423,9 @@ def test_process_wide_worker_saturation_is_an_explicit_emitter_denial(
             # Reserve the same process-wide admission used by real worker tests.
             slot = evaluation_module._WorkerSlot("agent0")
             try:
-                # agent-hooks b2 annotates sync Interceptor, supports async at runtime.
-                emitter = InterceptionEmitter().register(control)  # pyright: ignore[reportArgumentType]
-                record = await emitter.emit_unchecked(context("agent0"))
-                assert record.verdict.decision.value == "deny"
-                assert (
-                    record.verdict.reason == "runtime_error:acs_async_capacity_exceeded"
-                )
+                verdict = await control.intercept(context("agent0"))
+                assert verdict.decision.value == "deny"
+                assert verdict.reason == "runtime_error:acs_async_capacity_exceeded"
             finally:
                 slot.release()
             assert (

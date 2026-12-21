@@ -16,9 +16,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Self
 
-from agent_hooks import Decision, InterceptionPoint, Verdict
-
 from agent_control_spec._evaluation import evaluate_wire
+from agent_control_spec.hooks import (
+    Decision,
+    HookVerdict,
+    InterceptionPoint,
+    validate_agent_id,
+)
 from agent_control_spec.loading import (
     AsyncPolicyEvaluator,
     ManagedPolicyUsageError,
@@ -101,6 +105,7 @@ class AsyncAcsInterceptor:
         on_saturation: Saturation | str = Saturation.REJECT,
         max_pending: int = 64,
         admission_timeout: float = 5.0,
+        agent_id: str | None = None,
     ) -> None:
         for key, value in (
             ("max_concurrency", max_concurrency),
@@ -110,9 +115,24 @@ class AsyncAcsInterceptor:
                 raise ValueError(f"{key} must be a positive integer")
         if not _positive_timeout(admission_timeout):
             raise ValueError("admission_timeout must be finite and positive")
+        trusted_agent_id = validate_agent_id(agent_id)
         self._scope = Scope(scope)
         self._policy: ActivatedPolicy | None = policy
         managed = policy._managed  # pyright: ignore[reportPrivateUsage]
+        policy_agent_id = policy._agent_id  # pyright: ignore[reportPrivateUsage]
+        if (
+            trusted_agent_id is not None
+            and policy_agent_id is not None
+            and trusted_agent_id != policy_agent_id
+        ):
+            raise ValueError(
+                "AsyncAcsInterceptor agent_id disagrees with ActivatedPolicy agent_id"
+            )
+        if managed is None and trusted_agent_id is not None and policy_agent_id is None:
+            raise ValueError("Configure agent_id on ActivatedPolicy for local policies")
+        self._managed_agent_id = (
+            trusted_agent_id if trusted_agent_id is not None else policy_agent_id
+        )
         if managed is not None and (
             self._scope is not Scope.STRICT
             or max_concurrency != 8
@@ -149,7 +169,7 @@ class AsyncAcsInterceptor:
         self._start_failed = False
         self._backend_work: asyncio.Task[PolicyEvaluation] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._in_flight: set[asyncio.Future[Verdict]] = set()
+        self._in_flight: set[asyncio.Future[HookVerdict]] = set()
         self._waiters: OrderedDict[asyncio.Future[bool], float] = OrderedDict()
         self._reserved = 0
         self._drained = asyncio.Event()
@@ -190,55 +210,83 @@ class AsyncAcsInterceptor:
             )
         return loop
 
-    async def intercept(self, context: Mapping[str, Any]) -> Verdict:
-        """Await a scoped decision, with bounded admission before native work.
+    async def intercept(
+        self, context: Mapping[str, Any], *, agent_id: str | None = None
+    ) -> HookVerdict:
+        """Await a scoped 0.8 decision, with bounded admission before native work.
 
         Closed, saturated, and admission-timeout paths return deny verdicts.
         Invalid/missing points, unserializable contexts, and cross-loop use
-        raise boundary errors. The emitter records errors raised here as
-        ``host_error:interceptor_failed``; envelope validation may reject
-        invalid input before this method runs.
+        raise boundary errors. In managed remote mode, pass ``agent_id`` (or
+        configure it on ``ActivatedPolicy.activate`` / ``AsyncAcsInterceptor``)
+        to route multi-agent configurations without trusting request payload
+        identity.
         """
         loop = self._bind_loop()
+        call_agent_id = validate_agent_id(agent_id)
         if self._managed_runtime is not None:
+            if (
+                self._managed_agent_id is not None
+                and call_agent_id is not None
+                and call_agent_id != self._managed_agent_id
+            ):
+                raise ValueError(
+                    "Per-call agent_id disagrees with pinned AsyncAcsInterceptor agent_id"
+                )
             if self._start_failed:
                 raise ManagedPolicyUsageError(
                     "Remote startup failed before READY; call activate() again"
                 )
             if self._closed:
-                return Verdict.deny(reason="runtime_error:acs_async_closed")
+                return HookVerdict.deny(reason="runtime_error:acs_async_closed")
             if self._backend is None:
                 raise ManagedPolicyUsageError(
                     "Remote policy is not READY; use async with AsyncAcsInterceptor(policy)"
                 )
+        elif call_agent_id is not None:
+            raise ValueError(
+                "Per-call agent_id is only supported for managed remote policies; "
+                "configure agent_id on ActivatedPolicy for local policies"
+            )
+        if not isinstance(context, Mapping):
+            raise TypeError("context must be a mapping")
+        if "interception_point" not in context:
+            raise ValueError("context is missing interception_point")
+        raw_point = context["interception_point"]
+        if not isinstance(raw_point, str):
+            raise TypeError("context interception_point must be a string")
         # Validate before the scope bypass: governs() alone accepts typos as
         # unbound, which would turn an invalid point into an allow.
-        point = InterceptionPoint(context["interception_point"]).value
+        point = InterceptionPoint(raw_point).value
         if self._closed:
-            return Verdict.deny(reason="runtime_error:acs_async_closed")
+            return HookVerdict.deny(reason="runtime_error:acs_async_closed")
         if self._managed_runtime is not None:
             if self._backend_work is not None and not self._backend_work.done():
-                return Verdict.deny(reason="runtime_error:acs_async_capacity_exceeded")
+                return HookVerdict.deny(
+                    reason="runtime_error:acs_async_capacity_exceeded"
+                )
             try:
                 completion = checked_evaluation(
-                    await self._intercept_backend(point, context)
+                    await self._intercept_backend(
+                        point, context, agent_id=call_agent_id
+                    )
                 )
             except asyncio.CancelledError:
                 caller = asyncio.current_task()
                 if caller is not None and caller.cancelling():
                     raise
                 if self._closed:
-                    return Verdict.deny(reason="runtime_error:acs_async_closed")
+                    return HookVerdict.deny(reason="runtime_error:acs_async_closed")
                 raise ManagedPolicyUsageError(
                     "Managed evaluator cancelled without caller cancellation"
                 ) from None
             if self._closed:
-                return Verdict.deny(reason="runtime_error:acs_async_closed")
+                return HookVerdict.deny(reason="runtime_error:acs_async_closed")
             # FINAL gate in the outer coroutine, after the last internal await.
             assert_evaluation_current(completion)
             return completion.verdict
         if self._scope is Scope.BOUND_POINTS_ONLY and point not in self._points:
-            return Verdict(decision=Decision.ALLOW, reason="acs_point_unbound")
+            return HookVerdict(decision=Decision.ALLOW, reason="acs_point_unbound")
         deadline = None
         if (
             self._waiters
@@ -248,7 +296,9 @@ class AsyncAcsInterceptor:
                 self._on_saturation is Saturation.REJECT
                 or len(self._waiters) >= self._max_pending
             ):
-                return Verdict.deny(reason="runtime_error:acs_async_capacity_exceeded")
+                return HookVerdict.deny(
+                    reason="runtime_error:acs_async_capacity_exceeded"
+                )
             waiter: asyncio.Future[bool] = loop.create_future()
             deadline = loop.time() + self._admission_timeout
             self._waiters[waiter] = deadline
@@ -258,7 +308,9 @@ class AsyncAcsInterceptor:
                 async with asyncio.timeout_at(deadline):
                     granted = await waiter
             except TimeoutError:
-                return Verdict.deny(reason="runtime_error:acs_async_admission_timeout")
+                return HookVerdict.deny(
+                    reason="runtime_error:acs_async_admission_timeout"
+                )
             finally:
                 self._waiters.pop(waiter, None)
                 # Cancellation can arrive after a slot was reserved but before
@@ -272,7 +324,7 @@ class AsyncAcsInterceptor:
                     self._reserved -= 1
                     self._wake_waiters()
             if not granted:
-                return Verdict.deny(
+                return HookVerdict.deny(
                     reason="runtime_error:acs_async_closed"
                     if self._closed
                     else "runtime_error:acs_async_admission_timeout"
@@ -281,12 +333,14 @@ class AsyncAcsInterceptor:
             self._reserved += 1
         try:
             if self._closed:
-                return Verdict.deny(reason="runtime_error:acs_async_closed")
+                return HookVerdict.deny(reason="runtime_error:acs_async_closed")
             snapshot = json.dumps(context, allow_nan=False)
             # A delayed task can resume before its expired timeout callback.
             # Do not submit expired queued work, regardless of callback order.
             if deadline is not None and loop.time() >= deadline:
-                return Verdict.deny(reason="runtime_error:acs_async_admission_timeout")
+                return HookVerdict.deny(
+                    reason="runtime_error:acs_async_admission_timeout"
+                )
             assert self._executor is not None and self._policy is not None
             worker = self._executor.submit(
                 contextvars.copy_context().run,
@@ -310,13 +364,32 @@ class AsyncAcsInterceptor:
         return await asyncio.shield(work)
 
     async def _intercept_backend(
-        self, point: str, context: Mapping[str, object]
+        self,
+        point: str,
+        context: Mapping[str, object],
+        *,
+        agent_id: str | None = None,
     ) -> PolicyEvaluation:
         assert self._backend is not None
+        effective_agent_id = (
+            agent_id if agent_id is not None else self._managed_agent_id
+        )
         # Freeze before scheduling: caller mutation at our first await cannot
         # change the host-owned identity or payload observed by the backend.
         captured = freeze_context(context)
-        work = asyncio.create_task(self._backend.evaluate(point, captured))
+        # Strip untrusted request-supplied identity (Agent Hooks 0.8 §4.1/§4.5).
+        captured.pop("agent", None)
+        envelope = captured.get("envelope")
+        if isinstance(envelope, dict):
+            envelope.pop("agent", None)
+        evaluate_for_agent = getattr(self._backend, "evaluate_for_agent", None)
+        if callable(evaluate_for_agent):
+            coro: Any = evaluate_for_agent(effective_agent_id, point, captured)
+        else:
+            if effective_agent_id is not None:
+                captured["agent"] = {"id": effective_agent_id}
+            coro = self._backend.evaluate(point, captured)
+        work: asyncio.Task[PolicyEvaluation] = asyncio.create_task(coro)
         self._backend_work = work
         try:
             # Unlike the local thread path, cancellation must reach the remote
@@ -326,7 +399,7 @@ class AsyncAcsInterceptor:
             if work.done() and self._backend_work is work:
                 self._backend_work = None
 
-    def _completed(self, work: asyncio.Future[Verdict]) -> None:
+    def _completed(self, work: asyncio.Future[HookVerdict]) -> None:
         self._in_flight.remove(work)
         if not self._in_flight:
             self._drained.set()
@@ -335,7 +408,7 @@ class AsyncAcsInterceptor:
             work.exception()
 
     @staticmethod
-    def _report_worker_error(work: Future[Verdict]) -> None:
+    def _report_worker_error(work: Future[HookVerdict]) -> None:
         if work.cancelled():
             return
         error = work.exception()

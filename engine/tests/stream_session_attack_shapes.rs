@@ -24,7 +24,6 @@ use agent_control_spec::{
     AnnotatorDispatcher, AnnotatorInvocation, JsonValue, Manifest, PolicyDispatcher,
     PreparedPolicyInvocation, Runtime, RuntimeError, SafetyLevel, SegmentOutcome, StreamEndReason,
     StreamError, StreamSession, StreamSessionConfig, StreamSourceType, StreamSpan, StreamTrack,
-    Verdict,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -84,13 +83,14 @@ fn runtime(trigger: &'static str) -> Runtime {
 
 /// Evaluate one policy target as an ordinary whole snapshot, which is the
 /// section 18 path: one intervention point evaluation over the whole value.
-fn evaluate(runtime: &Runtime, policy_target: &str) -> Verdict {
-    runtime
+fn evaluate(runtime: &Runtime, policy_target: &str) -> String {
+    let verdict = runtime
         .evaluate_point(
             StreamSourceType::ModelGenerated.interception_point(),
             json!({"completion": {"text": policy_target}}),
         )
-        .verdict
+        .verdict;
+    serde_json::to_string(&verdict).expect("serialize verdict")
 }
 
 fn slice_runes(text: &str, start: u32, end: u32) -> String {
@@ -140,7 +140,7 @@ fn drive_incremental(runtime: &Runtime, payloads: &[&str], emit: bool) -> Increm
             StreamSpan::new(StreamSourceType::ModelGenerated, cursor, end).expect("valid span");
         let verdict = evaluate(runtime, &text);
         session
-            .record_verdict("harm", &span, &verdict)
+            .record_verdict_v08("harm", &span, Some(&verdict))
             .expect("the outcome records, a denial included");
         cursor = end;
         if session.is_ended() {
@@ -183,8 +183,9 @@ fn an_abandoned_attempt_settles_failed_and_its_retry_settles_clean() {
         .observe_text(StreamSourceType::ModelGenerated, "clean ")
         .expect("observe");
     let span = StreamSpan::new(StreamSourceType::ModelGenerated, 0, 6).expect("valid span");
+    let verdict = evaluate(&runtime, &text);
     first
-        .record_verdict("harm", &span, &evaluate(&runtime, &text))
+        .record_verdict_v08("harm", &span, Some(&verdict))
         .expect("harm clears");
     first
         .record_outcome("pii", &span, SegmentOutcome::Cleared)
@@ -197,8 +198,9 @@ fn an_abandoned_attempt_settles_failed_and_its_retry_settles_clean() {
         .observe_text(StreamSourceType::ModelGenerated, "and mo")
         .expect("observe");
     let span = StreamSpan::new(StreamSourceType::ModelGenerated, 6, 12).expect("valid span");
+    let verdict = evaluate(&runtime, &text);
     first
-        .record_verdict("harm", &span, &evaluate(&runtime, &text))
+        .record_verdict_v08("harm", &span, Some(&verdict))
         .expect("harm clears the tail");
     // pii never reports on [6, 12): the host abandons the attempt here.
 
@@ -237,8 +239,9 @@ fn an_abandoned_attempt_settles_failed_and_its_retry_settles_clean() {
     let span =
         StreamSpan::new(StreamSourceType::ModelGenerated, resume_at, end).expect("valid span");
     let value = format!("{released_by_first}{attempt}");
+    let verdict = evaluate(&runtime, &value);
     second
-        .record_verdict("harm", &span, &evaluate(&runtime, &value))
+        .record_verdict_v08("harm", &span, Some(&verdict))
         .expect("harm clears");
     second
         .record_outcome("pii", &span, SegmentOutcome::Cleared)
@@ -389,8 +392,8 @@ fn a_deny_lands_on_both_the_whole_snapshot_and_the_incremental_path() {
     let content = "clean forbidden text";
 
     // Section 18 path: one evaluation over the whole assembled value.
-    let whole = evaluate(&runtime, content);
-    assert_eq!(whole.decision.as_str(), "deny");
+    let whole: JsonValue = serde_json::from_str(&evaluate(&runtime, content)).unwrap();
+    assert_eq!(whole["decision"], "deny");
 
     // Section 18.1 path: the same runes, cut into payloads none of which
     // contains the term on its own, evaluated cumulatively.
@@ -418,8 +421,8 @@ fn a_clean_stream_settles_the_same_on_both_paths() {
     let runtime = runtime("forbidden");
     let content = "clean text throughout";
 
-    let whole = evaluate(&runtime, content);
-    assert_eq!(whole.decision.as_str(), "allow");
+    let whole: JsonValue = serde_json::from_str(&evaluate(&runtime, content)).unwrap();
+    assert_eq!(whole["decision"], "allow");
 
     let mut run = drive_incremental(&runtime, &["clean ", "text t", "hroughout"], true);
     assert_eq!(run.session.finish().reason, StreamEndReason::Complete);

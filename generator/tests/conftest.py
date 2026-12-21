@@ -93,3 +93,116 @@ def minimal_plan(**overrides: Any) -> dict[str, Any]:
     }
     plan.update(overrides)
     return plan
+
+
+class V08ContextBuilder:
+    """Agent Hooks 0.8 request builder for generator tests."""
+
+    _TS = "2026-01-01T00:00:00Z"
+
+    def input(self, content: Any = "hello", *, role: str = "user") -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "input",
+            "input": {"role": role, "content": content},
+        }
+
+    def output(self, content: Any = "ok") -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "output",
+            "output": {"content": content},
+        }
+
+    def pre_tool_call(
+        self,
+        *,
+        call_id: str = "c1",
+        name: str = "tool",
+        args: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "pre_tool_call",
+            "tool_call": {
+                "id": call_id,
+                "name": name,
+                "args": {} if args is None else args,
+            },
+        }
+
+    def post_tool_call(
+        self,
+        *,
+        call_id: str = "c1",
+        name: str = "tool",
+        args: dict[str, Any] | None = None,
+        value: Any = "ok",
+    ) -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "post_tool_call",
+            "tool_call": {
+                "id": call_id,
+                "name": name,
+                "args": {} if args is None else args,
+            },
+            "tool_result": {"id": call_id, "status": "ok", "value": value},
+        }
+
+    def pre_model_call(
+        self, *, model_id: str = "m", messages: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "pre_model_call",
+            "model": model_id,
+            "messages": [{"role": "user", "content": "hi"}]
+            if messages is None
+            else messages,
+        }
+
+    def post_model_call(
+        self,
+        *,
+        model_id: str = "m",
+        content: Any = "ok",
+        tool_calls: list[dict[str, Any]] | None = None,
+        finish_reason: str = "stop",
+    ) -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "post_model_call",
+            "model": model_id,
+            "response": {
+                "content": content,
+                "tool_calls": [] if tool_calls is None else tool_calls,
+                "finish_reason": finish_reason,
+            },
+        }
+
+    def agent_startup(
+        self, *, tools_registered: list[str] | None = None
+    ) -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "agent_startup",
+            "agent_init": {
+                "tools_registered": [] if tools_registered is None else tools_registered
+            },
+        }
+
+    def agent_shutdown(self, *, reason: str = "completed") -> dict[str, Any]:
+        return {
+            "spec": "agent-hooks/0.8",
+            "timestamp": self._TS,
+            "interception_point": "agent_shutdown",
+            "summary": {"reason": reason},
+        }

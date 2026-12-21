@@ -30,8 +30,7 @@ from agent_control_spec_generator.plan import (
     parse_policy_plan,
 )
 from agent_control_spec_generator.text import code_block, inline_code
-from agent_hooks import AgentContextBuilder
-from conftest import minimal_plan
+from conftest import V08ContextBuilder, minimal_plan
 
 
 @pytest.mark.parametrize(
@@ -80,7 +79,7 @@ def test_multiline_raw_pattern_is_rendered_and_evaluated_unchanged():
             result.slug: {"modules": {"policy.rego": result.rego}},
         },
     )
-    builder = AgentContextBuilder(agent_id="a", framework="test", session_id="s")
+    builder = V08ContextBuilder()
     assert (
         policy.evaluate("input", builder.input(content=pattern)).decision.value
         == "deny"

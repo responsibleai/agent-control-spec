@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -53,7 +52,7 @@ def _apply_resource_limits() -> None:
 
 
 def main() -> int:
-    """Evaluate one bounded request and emit the existing agent-hooks verdict wire."""
+    """Evaluate one bounded request and emit the Agent Hooks 0.8 verdict wire."""
     try:
         _apply_resource_limits()
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -69,23 +68,27 @@ def main() -> int:
             "bundles",
             "point",
             "context",
+            "agent_id",
         }:
             raise TypeError("Invalid policy evaluation request")
-        manifest, point, context = (
+        manifest, point, context, agent_id = (
             request["manifest"],
             request["point"],
             request["context"],
+            request["agent_id"],
         )
         if (
             not isinstance(manifest, str)
             or not isinstance(point, str)
             or not isinstance(context, dict)
+            or not isinstance(agent_id, str)
+            or not agent_id.strip()
         ):
             raise TypeError("Invalid policy evaluation request")
         bundles = validate_acs_artifacts(manifest, request["bundles"])
-        policy = ActivatedPolicy.from_memory(manifest, bundles)
+        policy = ActivatedPolicy.from_memory(manifest, bundles, agent_id=agent_id)
         verdict = policy.evaluate(point, context)
-        print(json.dumps(verdict.to_wire(), allow_nan=False))
+        print(verdict.to_wire_json())
         return 0
     except (PolicyError, ValueError, TypeError, RuntimeError):
         print('{"error":"evaluation_failed"}')

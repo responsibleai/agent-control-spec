@@ -16,7 +16,7 @@ use agent_control_spec::{
     AnnotatorDispatcher, AnnotatorInvocation, JsonValue, Manifest, PolicyDispatcher,
     PreparedPolicyInvocation, RuneRange, Runtime, RuntimeError, SafetyLevel, SegmentOutcome,
     StreamEndReason, StreamError, StreamSession, StreamSessionConfig, StreamSourceType, StreamSpan,
-    StreamTrack, Verdict,
+    StreamTrack,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -74,14 +74,16 @@ fn runtime(trigger: &'static str) -> Runtime {
     .unwrap()
 }
 
-/// Evaluate one policy target as an ordinary whole snapshot.
-fn evaluate(runtime: &Runtime, policy_target: &str) -> Verdict {
-    runtime
+/// Evaluate one policy target as an ordinary whole snapshot and return the
+/// Agent Hooks 0.8 verdict JSON object.
+fn evaluate(runtime: &Runtime, policy_target: &str) -> String {
+    let verdict = runtime
         .evaluate_point(
             StreamSourceType::ModelGenerated.interception_point(),
             json!({"completion": {"text": policy_target}}),
         )
-        .verdict
+        .verdict;
+    serde_json::to_string(&verdict).expect("serialize verdict")
 }
 
 fn slice_runes(text: &str, start: u32, end: u32) -> String {
@@ -168,7 +170,8 @@ impl Host {
             }
         };
         let verdict = evaluate(runtime, &policy_target);
-        self.session.record_verdict("harm", &span, &verdict)?;
+        self.session
+            .record_verdict_v08("harm", &span, Some(&verdict))?;
         self.eval_cursor = end;
         if let Some(safe) = self.session.advance(StreamTrack::Response) {
             if self.session.config().safety_level.withholds() {
@@ -307,7 +310,7 @@ fn withholding_holds_text_that_no_task_has_cleared() {
     let span = StreamSpan::new(StreamSourceType::ModelGenerated, 0, 11).unwrap();
     let verdict = evaluate(&runtime, "hello there");
     session
-        .record_verdict("harm", &span, &verdict)
+        .record_verdict_v08("harm", &span, Some(&verdict))
         .expect("one task clears");
     // The second task has not reported, so nothing is releasable.
     assert_eq!(session.advance(StreamTrack::Response), None);
@@ -441,7 +444,7 @@ fn drive_resumed(
         let value = format!("{retained}{attempt_text}");
         let verdict = evaluate(runtime, &value);
         session
-            .record_verdict("harm", &span, &verdict)
+            .record_verdict_v08("harm", &span, Some(&verdict))
             .expect("the outcome records, a denial included");
         cursor = end;
         if session.is_ended() {

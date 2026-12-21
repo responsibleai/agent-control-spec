@@ -2,43 +2,43 @@
 
 ## Unreleased
 
-- **Agent Hooks 0.8 is the Rust engine's hook wire format.**
-  Register the policy with `ActivatedPolicy::register_hooks`; no ACS
-  wire-version setting is needed. This path supports whole-target transforms
-  and optional host-configured agent identity. ACS now pins
-  `agent-hooks-sdk` to `0.8.0-beta.1`, a breaking SDK upgrade for Rust hosts.
-  Timed hooks require an active Tokio runtime. The built-in HTTP and
-  in-process Rego dispatchers use the remaining hook budget. When the emitter
-  stops waiting, ACS aborts queued evaluations and stops admitting further
-  dispatch for that call.
-- **Breaking (Rust): the engine's Agent Hooks host API is 0.8 only.** The
-  0.1 hook host adapter is removed, with no feature flag, wire-version
-  selector or fallback. Removed items:
-  - `agent_control_spec::AcsInterceptor`
-  - `ActivatedPolicy::interceptor()`
-  - the public `interceptor` module (use `RuntimeError` instead of
-    `interceptor::EvaluationError`)
-  - the `AgentContext` and `Interceptor` re-exports
-
-  `Decision`, `EnforcementMode`, `Evidence`, `InterceptionPoint`, `Transform`,
-  `Verdict` and `Warning` are still re-exported. They describe `Runtime` and
-  `StreamSession` results.
-
-  - Migration: replace `policy.interceptor()` registered on an
-    `InterceptionEmitter` with
-    `policy.register_hooks(HookEmitter::builder(), agent_id)?.build()?`, and
-    emit `agent_hooks::v08` requests. If you used `AcsInterceptor::new(runtime)`,
-    activate the runtime first with `ActivatedPolicy::activate(runtime)?`.
-    Replace `with_name` with `policy.register_named_hooks(builder, agent_id, name)`
-    to keep distinct labels in `verdicts[].name`.
-  - Rollback: pin the previous release, `agent-control-spec = "=0.4.0-beta.2"`,
-    which still ships the 0.1 `AcsInterceptor`. Also pin the Agent Hooks 0.1
-    `agent-hooks-sdk` it was built against and follow that release's README;
-    it does not compile against `agent-hooks-sdk` 0.8.
-
-  The .NET SDK is already 0.8-only (see .NET SDK 0.5.0-beta.3). The Python
-  and Node packages are unchanged and remain on Agent Hooks 0.1 until
-  upstream ships 0.8 runtimes for those languages.
+- **Breaking (All SDKs): Agent Hooks 0.8 is now the only hook wire format
+  across Rust, .NET, Python (including optional `remote-policy`), and Node.**
+  Every SDK validates inbound requests and projects schema-validated
+  `agent-hooks/0.8` responses (including whole-member transforms, strict 0.8
+  numeric admission, canonical evidence byte caps, and trusted host
+  `agent_id` enforcement) through the shared native `agent_hooks::v08` layer,
+  with no wire-version selector and no 0.1 fallback.
+  - **Rust (`engine/`):** `ActivatedPolicy::register_hooks` and
+    `register_named_hooks` on `agent_hooks::v08::HookEmitterBuilder` are the
+    only host entry points. Removed `agent_control_spec::AcsInterceptor`,
+    `ActivatedPolicy::interceptor()`, public `interceptor` module access,
+    `AgentContext`/`Interceptor` re-exports, and legacy 0.1
+    `StreamSession::record_verdict` (use `StreamSession::record_verdict_v08`).
+    Timed hooks require the `tokio` feature and an active Tokio runtime.
+  - **Python (`sdk/python/` + `sdk/remote-policy/python/` + `generator/`):**
+    Removed the 0.1 `agent-hooks-sdk` runtime dependency. Exported typed 0.8
+    wire contracts (`AGENT_HOOKS_SPEC`, `InterceptionPoint`, `Decision`,
+    `Warning`, `HookVerdict`, `HookResponse`) directly from
+    `agent_control_spec`, added optional trusted `agent_id` to
+    `AcsInterceptor`, `ActivatedPolicy`, and `AsyncAcsInterceptor` (including
+    trusted multi-agent routing and worker IPC propagation for remote
+    policies), migrated `StreamSession.record_verdict` to `record_verdict_v08`
+    (settling malformed/wrong-point verdicts as `host_error:verdict_invalid`),
+    and updated `generator` to emit 0.8 point-specific `policy_target`
+    selectors (`$.input`, `$.tool_call.args`, etc.).
+  - **Node (`sdk/node/`):** Removed the 0.1 `@responsibleai/agent-hooks`
+    runtime dependency. Exported strict 0.8 TypeScript contracts
+    (`AGENT_HOOKS_SPEC`, `HookRequest`, `HookTransform`, `HookVerdict`,
+    `HookResponse`), validated native responses at runtime instead of blind
+    casts, rejected non-finite numbers (`NaN`/`Infinity`), added optional
+    trusted `agentId`, and migrated `StreamSession.recordVerdict` to
+    `record_verdict_v08`.
+  - **.NET (`sdk/dotnet/` + `sdk/ffi/`):** Already 0.8-only (see `.NET SDK
+    0.5.0-beta.3`); `sdk/ffi` now shares the canonical `engine::wire` 0.8
+    request/response helper.
+  - **Rollback:** pin the previous release (`0.4.0-beta.2` / `0.4.0b2`)
+    together with its matching 0.1 `agent-hooks` package.
 - Conformance: the vendored Agent Hooks 0.1 corpus and its CTK
   reference-host harness are replaced by the upstream Agent Hooks 0.8 corpus
   (117 vectors from `responsibleai/agent-hooks` `79aa6d9`, tag

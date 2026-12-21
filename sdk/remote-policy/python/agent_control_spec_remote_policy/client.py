@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Self, TypeVar
 
-from agent_hooks import Verdict
+from agent_control_spec import HookVerdict
 
 from .auth import Credential, CredentialProviderRegistry
 from .evaluation import evaluate_policy_snapshot
@@ -154,9 +154,9 @@ class _OwnedSource:
 
 @dataclass(frozen=True, slots=True)
 class SnapshotEvaluation:
-    """Full native verdict bound to the exact client, agent and immutable snapshot."""
+    """Full native 0.8 verdict bound to the exact client, agent and immutable snapshot."""
 
-    verdict: Verdict
+    verdict: HookVerdict
     _client: RemotePolicyClient
     _agent_id: str
     _snapshot: PolicySnapshot
@@ -175,7 +175,7 @@ class RemotePolicyClient:
 
     def __init__(self, poller: PolicyPollerProtocol) -> None:
         self._poller = poller
-        self._evaluation: asyncio.Task[Verdict] | None = None
+        self._evaluation: asyncio.Task[HookVerdict] | None = None
         self._closed = False
         self._cleanup_failed = False
 
@@ -342,7 +342,7 @@ class RemotePolicyClient:
         if cancelled:
             raise asyncio.CancelledError
 
-    def _evaluation_finished(self, work: asyncio.Task[Verdict]) -> None:
+    def _evaluation_finished(self, work: asyncio.Task[HookVerdict]) -> None:
         if not work.cancelled() and work.exception() is not None:
             if isinstance(work.exception(), PolicyCloseError):
                 self._cleanup_failed = True
@@ -382,7 +382,7 @@ class RemotePolicyClient:
         context: Mapping[str, JsonValue],
         *,
         timeout_seconds: float = 10,
-    ) -> Verdict:
+    ) -> HookVerdict:
         """Return the native ACS verdict only while its policy is still current.
 
         Host code supplies the existing agent-hooks context and applies the

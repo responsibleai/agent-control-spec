@@ -11,25 +11,29 @@ ANNOTATOR_TYPES = frozenset({"classifier", "llm", "endpoint"})
 DECISIONS = frozenset({"allow", "warn", "deny", "escalate", "transform"})
 MAX_REPAIR_ATTEMPTS = 5
 POLICY_INPUT_POINT_KEY = "intervention_point"
-POLICY_TARGET = "$.target"
 
 
 @dataclass(frozen=True)
 class InterventionPointSpec:
     name: str
+    policy_target: str
     policy_target_kind: str
     tool_name_from: str | None = None
 
 
 INTERVENTION_POINTS = (
-    InterventionPointSpec("agent_startup", "agent_metadata"),
-    InterventionPointSpec("input", "user_input"),
-    InterventionPointSpec("pre_model_call", "model_request"),
-    InterventionPointSpec("post_model_call", "model_response"),
-    InterventionPointSpec("pre_tool_call", "tool_args", "$.tool_call.name"),
-    InterventionPointSpec("post_tool_call", "tool_result", "$.tool_call.name"),
-    InterventionPointSpec("output", "assistant_output"),
-    InterventionPointSpec("agent_shutdown", "shutdown_summary"),
+    InterventionPointSpec("agent_startup", "$.agent_init", "agent_metadata"),
+    InterventionPointSpec("input", "$.input", "user_input"),
+    InterventionPointSpec("pre_model_call", "$.messages", "model_request"),
+    InterventionPointSpec("post_model_call", "$.response", "model_response"),
+    InterventionPointSpec(
+        "pre_tool_call", "$.tool_call.args", "tool_args", "$.tool_call.name"
+    ),
+    InterventionPointSpec(
+        "post_tool_call", "$.tool_result.value", "tool_result", "$.tool_call.name"
+    ),
+    InterventionPointSpec("output", "$.output", "assistant_output"),
+    InterventionPointSpec("agent_shutdown", "$.summary", "shutdown_summary"),
 )
 INTERVENTION_POINT_NAMES = tuple(point.name for point in INTERVENTION_POINTS)
 INTERVENTION_POINT_BY_NAME = {point.name: point for point in INTERVENTION_POINTS}

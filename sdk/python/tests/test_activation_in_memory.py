@@ -12,7 +12,8 @@ import pathlib
 
 import pytest
 from agent_control_spec import ActivatedPolicy, ManifestInvalidError
-from agent_hooks import AgentContextBuilder
+
+from ._v08_helpers import v08_input
 
 MANIFEST = """
 agent_control_specification_version: "0.4.0-alpha.1"
@@ -45,9 +46,7 @@ def activate(decision: str, reason: str) -> ActivatedPolicy:
 
 
 def context():
-    return AgentContextBuilder(agent_id="a", framework="test", session_id="s").input(
-        content="hello"
-    )
+    return v08_input("hello")
 
 
 def decide(policy: ActivatedPolicy):

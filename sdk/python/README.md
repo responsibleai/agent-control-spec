@@ -30,28 +30,27 @@ and an inert operation. For the composition logic, see
 
 The Python snippets below build on one another. Run them in the same
 interpreter from the repository root; the async example is independent.
-First, register one policy:
+First, construct an Agent Hooks 0.8 interceptor for one policy:
 
 ```python
-from agent_hooks import InterceptionEmitter, EnforcementMode
 from agent_control_spec import AcsInterceptor
 
-emitter = InterceptionEmitter(mode=EnforcementMode.ENFORCE)
-emitter.register(AcsInterceptor("examples/python_composition/limits.yaml"), "limits")
+limits = AcsInterceptor("examples/python_composition/limits.yaml", name="limits")
 ```
 
 The manifest binds policies (Rego and Cedar through their built-in
 evaluators, or `test` doubles) to interception points; the
-runtime evaluates each context and returns an agent-hooks verdict.
+runtime evaluates each Agent Hooks 0.8 request and returns a
+schema-validated `HookVerdict`.
 Evaluation failures normalize into fail-closed `deny` verdicts with
 `runtime_error:*` reasons. Construction raises on loading errors, and
-`intercept()` raises if the context cannot be serialized. An unknown or
-missing point name in that context returns a fail-closed deny.
+`intercept()` raises if the request cannot be serialized. An unknown or
+missing point name in that request returns a fail-closed deny.
 Do not catch failures and return an allow.
 
 `AcsInterceptor` is synchronous. Releasing the GIL lets other threads
-run, but does not yield the calling event loop. Agent Hooks can enforce
-its interceptor timeout only on an awaitable return.
+run, but does not yield the calling event loop. Async hosts should use
+`AsyncAcsInterceptor` so timeouts can preempt waiting.
 
 ## Async hosts and partial-policy scope
 
@@ -61,26 +60,34 @@ reuse the adapter across requests, and close it before shutting down
 that loop.
 
 ```python
-from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
-from agent_hooks import AgentContextBuilder, InterceptionEmitter
+from agent_control_spec import (
+    AGENT_HOOKS_SPEC,
+    ActivatedPolicy,
+    AsyncAcsInterceptor,
+    Decision,
+)
 
 async_policy = ActivatedPolicy.activate("examples/python_composition/limits.yaml")
 
 
 async def serve():
     async with AsyncAcsInterceptor(async_policy, max_concurrency=8) as control:
-        emitter = InterceptionEmitter(timeout=1.0).register(control, control.name)
-        context = AgentContextBuilder(
-            agent_id="example", framework="example", session_id="session-1"
-        )
-        outcome = await emitter.emit(
-            context.pre_tool_call(
-                call_id="call-1",
-                name="issue_refund",
-                args={"order_id": "A-1001", "amount": 150},
-            )
-        )
-        return outcome.target  # the operation must consume the enforced target
+        request = {
+            "spec": AGENT_HOOKS_SPEC,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "interception_point": "pre_tool_call",
+            "tool_call": {
+                "id": "call-1",
+                "name": "issue_refund",
+                "args": {"order_id": "A-1001", "amount": 150},
+            },
+        }
+        verdict = await control.intercept(request)
+        if verdict.decision is Decision.TRANSFORM and verdict.transform is not None:
+            return dict(verdict.transform["args"])
+        if verdict.decision is Decision.ALLOW:
+            return request["tool_call"]["args"]
+        raise RuntimeError(f"blocked: {verdict.reason}")
 ```
 
 This isolated tool-call example returns an amount capped to 100. It is
@@ -238,31 +245,30 @@ on its first decision instead.
 
 ```python
 from pathlib import Path
-from agent_control_spec import ActivatedPolicy
-from agent_hooks import AgentContextBuilder
+from agent_control_spec import AGENT_HOOKS_SPEC, ActivatedPolicy
 
 manifest_path = Path("examples/python_composition/limits.yaml")
 policy = ActivatedPolicy(str(manifest_path))  # once per policy version
-builder = AgentContextBuilder(
-    agent_id="refund-assistant", framework="example", session_id="evaluation"
-)
 for amount in (40, 150):
-    context = builder.pre_tool_call(
-        call_id=f"refund-{amount}",
-        name="issue_refund",
-        args={"order_id": "A-1001", "amount": amount},
-    )
+    context = {
+        "spec": AGENT_HOOKS_SPEC,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "interception_point": "pre_tool_call",
+        "tool_call": {
+            "id": f"refund-{amount}",
+            "name": "issue_refund",
+            "args": {"order_id": "A-1001", "amount": amount},
+        },
+    }
     verdict = policy.evaluate("pre_tool_call", context)
     print(verdict.to_wire())
 ```
 
-This returns `allow` for 40 and a `transform` setting `$target.amount`
-to 100 for 150. Evaluation alone neither changes the context nor runs
-the operation. The host must prevent denied calls and apply permitted
-transforms. An Agent Hooks emitter applies them and returns
-`outcome.target`; the operation must use that value. `emit()` raises
-`InterceptionBlocked` on denial. The complete example handles both paths.
-In `EVALUATE_ONLY` mode, denies and transforms are recorded but not enforced.
+This returns `allow` for 40 and an Agent Hooks 0.8 whole-member `transform`
+(`{"args": {"order_id": "A-1001", "amount": 100}}`) for 150. Evaluation
+alone neither changes the context nor runs the operation. The host must
+prevent denied calls and apply permitted transforms so the operation uses
+the replaced member.
 
 `warn` policy output becomes an allow carrying warnings; `escalate`
 becomes a deny carrying an `approval` block. Without a resolver, an

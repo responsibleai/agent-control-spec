@@ -20,8 +20,7 @@ from agent_control_spec_generator.llm import (
 )
 from agent_control_spec_generator.output import output_lock
 from agent_control_spec_generator.plan import PlanError, parse_policy_plan
-from agent_hooks import AgentContextBuilder
-from conftest import minimal_plan
+from conftest import V08ContextBuilder, minimal_plan
 
 
 def generate(tmp_path, **kwargs):
@@ -190,9 +189,7 @@ def test_annotation_aliases_are_wired_and_change_a_real_verdict(tmp_path, condit
         {result.slug: {"modules": {"p.rego": result.rego}}},
         annotator_dispatcher=annotator,
     )
-    context = AgentContextBuilder(agent_id="a", framework="t", session_id="s").input(
-        content="x"
-    )
+    context = V08ContextBuilder().input(content="x")
     assert policy.evaluate("input", context).reason == "blocked"
     assert calls == ["pii"]
 
@@ -214,6 +211,7 @@ def test_quoted_transform_paths_are_preserved(tmp_path, path):
     result = GenerationEngine(StubLanguageModel([plan])).generate(
         prompt="x", write=False
     )
+    assert json.dumps(path) in result.rego
     policy = ActivatedPolicy.from_memory(
         result.manifest_yaml,
         {
@@ -222,14 +220,9 @@ def test_quoted_transform_paths_are_preserved(tmp_path, path):
     )
     verdict = policy.evaluate(
         "output",
-        AgentContextBuilder(
-            agent_id="a",
-            framework="t",
-            session_id="s",
-        ).output(content="a secret"),
+        V08ContextBuilder().output(content="a secret"),
     )
-    assert verdict.transform.path == path
-    assert verdict.transform.value == "a [REDACTED]"
+    assert verdict.transform == {"output": {"content": "a [REDACTED]"}}
 
 
 @pytest.mark.parametrize(

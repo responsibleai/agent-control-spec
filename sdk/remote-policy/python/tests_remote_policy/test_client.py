@@ -14,7 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from agent_control_spec import ActivatedPolicy
+from agent_control_spec import AGENT_HOOKS_SPEC, ActivatedPolicy, HookVerdict
 from agent_control_spec_remote_policy import RemotePolicyClient
 from agent_control_spec_remote_policy import client as client_module
 from agent_control_spec_remote_policy.auth import (
@@ -36,7 +36,6 @@ from agent_control_spec_remote_policy.poller import (
     StartupError,
     decode_json,
 )
-from agent_hooks import AgentContextBuilder, Verdict
 
 from examples.remote_policy.server import PolicyServer
 
@@ -50,13 +49,17 @@ from .test_remote_policy import (
 
 
 def context(agent_id: str, amount: float = 75) -> dict[str, JsonValue]:
-    raw = AgentContextBuilder(
-        agent_id=agent_id, framework="client-test", session_id="test"
-    ).pre_tool_call(
-        call_id="refund-test",
-        name="issue_refund",
-        args={"order_id": "example-order", "amount": amount},
-    )
+    _ = agent_id  # Agent Hooks 0.8 omits untrusted agent identity from wire requests.
+    raw = {
+        "spec": AGENT_HOOKS_SPEC,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "interception_point": "pre_tool_call",
+        "tool_call": {
+            "id": "refund-test",
+            "name": "issue_refund",
+            "args": {"order_id": "example-order", "amount": amount},
+        },
+    }
     decoded = decode_json(json.dumps(raw).encode("utf-8"))
     assert isinstance(decoded, dict)
     return decoded
@@ -100,7 +103,7 @@ def test_yaml_only_client_downloads_updates_and_returns_native_verdicts(
                 verdict = await policies.evaluate(
                     "agent0", "pre_tool_call", context("agent0")
                 )
-                assert isinstance(verdict, Verdict)
+                assert isinstance(verdict, HookVerdict)
                 assert verdict.to_wire() == native.to_wire()
                 assert verdict.decision.value == "allow"
                 assert await policies.refresh("agent0") is snapshot
@@ -293,12 +296,12 @@ def test_client_checks_current_policy_after_awaited_evaluation(
             selected: Mapping[str, JsonValue],
             *,
             timeout_seconds: float = 10,
-        ) -> Verdict:
+        ) -> HookVerdict:
             assert snapshot.selection.agent_id == "agent0"
             assert point == "pre_tool_call" and selected and timeout_seconds == 10
             entered.set()
             await release.wait()
-            return Verdict.from_wire({"decision": "allow"})
+            return HookVerdict.from_wire({"decision": "allow"})
 
         monkeypatch.setattr(client_module, "evaluate_policy_snapshot", held)
         async with PolicyPoller(config, source, clock=clock) as poller:
@@ -366,11 +369,11 @@ def test_client_freezes_host_context_and_rejects_parallel_admission(
             selected: Mapping[str, JsonValue],
             *,
             timeout_seconds: float = 10,
-        ) -> Verdict:
+        ) -> HookVerdict:
             entered.set()
             await release.wait()
             assert json.dumps(selected, sort_keys=True) == expected
-            return Verdict.from_wire({"decision": "allow"})
+            return HookVerdict.from_wire({"decision": "allow"})
 
         monkeypatch.setattr(client_module, "evaluate_policy_snapshot", held)
         async with PolicyPoller(config, source, clock=FakeClock()) as poller:

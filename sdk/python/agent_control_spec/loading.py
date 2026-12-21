@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, TypeVar, runtime_checkable
 
-from agent_hooks import Verdict
+from agent_control_spec.hooks import HookVerdict
 
 MANAGED_ACTIVATION_API_VERSION = 1
 _START_TIMEOUT = 240.0
@@ -47,8 +47,8 @@ class PolicyEvaluation(Protocol):
     """One complete verdict bound to its policy snapshot and lifetime."""
 
     @property
-    def verdict(self) -> Verdict:
-        """The full native verdict, not an authorization to defer execution."""
+    def verdict(self) -> HookVerdict:
+        """The full native 0.8 verdict, not an authorization to defer execution."""
         ...
 
     def assert_current(self) -> None:
@@ -105,14 +105,14 @@ def _checked_backend(value: object) -> AsyncPolicyEvaluator:
 
 
 def _check_verdict(value: object) -> None:
-    if not isinstance(value, Verdict):
-        raise ManagedPolicyUsageError("PolicyEvaluation must contain a Verdict")
+    if not isinstance(value, HookVerdict):
+        raise ManagedPolicyUsageError("PolicyEvaluation must contain a HookVerdict")
 
 
 def checked_evaluation(value: object) -> PolicyEvaluation:
     """Reject invalid custom completions before the final synchronous gate."""
     message = (
-        "Managed evaluator must return PolicyEvaluation with a Verdict "
+        "Managed evaluator must return PolicyEvaluation with a HookVerdict "
         "and synchronous assert_current()"
     )
     try:
