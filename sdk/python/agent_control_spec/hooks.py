@@ -170,7 +170,9 @@ def _validate_extensions(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
             raise ValueError(
                 f"hook response extension key {key!r} must match ^[a-z][a-z0-9_]*$"
             )
-    serialized = json.dumps(raw_ext, allow_nan=False, separators=(",", ":"))
+    serialized = json.dumps(
+        _thaw_json_value(raw_ext), allow_nan=False, separators=(",", ":")
+    )
     if len(serialized.encode("utf-8")) > _MAX_EXTENSIONS_BYTES:
         raise ValueError(
             f"hook response 'extensions' exceeds {_MAX_EXTENSIONS_BYTES} bytes"
