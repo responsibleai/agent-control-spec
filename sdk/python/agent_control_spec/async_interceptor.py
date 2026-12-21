@@ -79,9 +79,9 @@ class AsyncAcsInterceptor:
 
     ``Saturation.REJECT`` denies immediately when all workers are busy.
     ``Saturation.WAIT`` admits at most ``max_pending`` waiters, each for at
-    most ``admission_timeout`` seconds. Its five-second default matches
-    the emitter's default budget but is configured independently. The
-    emitter's timeout still caps admission plus evaluation.
+    most ``admission_timeout`` seconds. Enforce an end-to-end host deadline
+    (for example ``asyncio.wait_for``) around :meth:`intercept` when one
+    budget must cap admission plus evaluation.
 
     Timeout/cancellation stops waiting, not evaluation. Capacity stays
     occupied until the native call returns. Configure finite operation
@@ -181,7 +181,7 @@ class AsyncAcsInterceptor:
 
     @property
     def name(self) -> str:
-        """Payload-free registration name; pass it to ``emitter.register``."""
+        """Payload-free registration name for host logs and composition records."""
         return self._name
 
     @property

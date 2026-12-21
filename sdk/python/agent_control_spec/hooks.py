@@ -20,7 +20,8 @@ from types import MappingProxyType
 from typing import Any, Final
 
 AGENT_HOOKS_SPEC: Final[str] = "agent-hooks/0.8"
-_EXTENSION_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]*$")
+_EXTENSION_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\A[a-z][a-z0-9_]*\Z")
+_MAX_EXTENSIONS_BYTES: Final[int] = 65_536
 
 
 class InterceptionPoint(str, Enum):
@@ -100,7 +101,7 @@ def _thaw_json_value(value: Any) -> Any:
 
 
 def _optional_str(data: Mapping[str, Any], key: str) -> str | None:
-    if key not in data or data[key] is None:
+    if key not in data:
         return None
     value = data[key]
     if not isinstance(value, str):
@@ -109,7 +110,7 @@ def _optional_str(data: Mapping[str, Any], key: str) -> str | None:
 
 
 def _optional_mapping(data: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
-    if key not in data or data[key] is None:
+    if key not in data:
         return None
     value = data[key]
     if not isinstance(value, Mapping):
@@ -145,9 +146,9 @@ class Warning:
 
 
 def _optional_str_tuple(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
-    value = data.get(key)
-    if value is None:
+    if key not in data:
         return ()
+    value = data[key]
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         raise TypeError(f"{key} must be a sequence of strings")
     items: list[str] = []
@@ -159,19 +160,24 @@ def _optional_str_tuple(data: Mapping[str, Any], key: str) -> tuple[str, ...]:
 
 
 def _validate_extensions(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    if "extensions" not in data or data["extensions"] is None:
+    if "extensions" not in data:
         return None
     raw_ext = data["extensions"]
     if not isinstance(raw_ext, Mapping):
         raise TypeError("hook response 'extensions' must be a JSON object")
-    for key, value in raw_ext.items():
-        if not isinstance(key, str) or _EXTENSION_KEY_RE.match(key) is None:
+    for key in raw_ext:
+        if not isinstance(key, str) or _EXTENSION_KEY_RE.fullmatch(key) is None:
             raise ValueError(
                 f"hook response extension key {key!r} must match ^[a-z][a-z0-9_]*$"
             )
-        if not isinstance(value, Mapping):
-            raise TypeError(f"hook response extension {key!r} must be a JSON object")
-    return _freeze_json_value(raw_ext)
+    serialized = json.dumps(raw_ext, allow_nan=False, separators=(",", ":"))
+    if len(serialized.encode("utf-8")) > _MAX_EXTENSIONS_BYTES:
+        raise ValueError(
+            f"hook response 'extensions' exceeds {_MAX_EXTENSIONS_BYTES} bytes"
+        )
+    frozen = _freeze_json_value(raw_ext)
+    assert isinstance(frozen, Mapping)
+    return frozen
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,12 +319,10 @@ class HookVerdict:
         if not isinstance(raw_decision, str):
             raise TypeError("verdict.decision must be a string")
         decision = Decision(raw_decision)
-        raw_warnings = data.get("warnings")
-        warnings: tuple[Warning, ...]
-        if raw_warnings is None:
+        if "warnings" not in data:
             warnings = ()
-        elif isinstance(raw_warnings, list):
-            warnings = tuple(Warning.from_wire(item) for item in raw_warnings)
+        elif isinstance(data["warnings"], list):
+            warnings = tuple(Warning.from_wire(item) for item in data["warnings"])
         else:
             raise TypeError("verdict.warnings must be a list")
         return cls(

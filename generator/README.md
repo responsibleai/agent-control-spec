@@ -18,10 +18,10 @@ python -m pip install ./sdk/python ./generator
 ```
 
 Building `sdk/python` requires Rust and the package's maturin build backend.
-The dependency floor is SDK `0.4.0a4`, the first version with the authoring helper.
-The SDK is on PyPI, so `python -m pip install --pre agent-control-spec ./generator`
-installs both. Install the SDK from this checkout only to test unreleased engine
-changes.
+The generator requires the matching core `agent-control-spec` release (its
+dependency floor tracks the core version in lockstep because it imports the
+Agent Hooks 0.8 wire helpers and `agent_id` activation API). Install both from
+this checkout while testing unreleased changes.
 If dependency resolution is bypassed or an editable native build is stale, the
 generator reports the incompatible binding on first use, before any model call.
 

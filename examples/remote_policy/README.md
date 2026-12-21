@@ -45,16 +45,25 @@ shows authentication and ownership.
 ## Same application setup for local and remote YAML
 
 ```python
-from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
+import asyncio
+from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor, HookVerdict
 
 policy = ActivatedPolicy.activate("policies.yaml")
 
 
-async def serve(request, *, agent_id: str | None = None):
+async def main(app):
+    # Open AsyncAcsInterceptor once for the application's lifetime.
     async with AsyncAcsInterceptor(policy) as control:
-        verdict = await control.intercept(request, agent_id=agent_id)
-        # Apply whole-member transforms or deny before executing the effect.
-        return verdict
+        await app.run(control)
+
+
+async def guard(control, request, *, agent_id: str | None = None):
+    try:
+        return await asyncio.wait_for(
+            control.intercept(request, agent_id=agent_id), timeout=5.0
+        )
+    except TimeoutError:
+        return HookVerdict.deny(reason="host_error:interceptor_timeout")
 ```
 
 For local manifests, activation performs the existing native preparation.

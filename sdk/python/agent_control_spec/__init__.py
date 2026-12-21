@@ -39,12 +39,14 @@ from agent_control_spec.hooks import (
     HookVerdict,
     InterceptionPoint,
     Warning,
+    _validate_extensions,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_control_spec.hooks import (
     validate_agent_id as _validate_agent_id,
 )
 from agent_control_spec.loading import (
     MANAGED_ACTIVATION_API_VERSION,
+    AgentScopedAsyncPolicyEvaluator,
     AsyncPolicyEvaluator,
     ManagedActivation,
     ManagedPolicyUsageError,
@@ -61,6 +63,7 @@ __all__ = [
     "PERF_TELEMETRY_LEVELS",
     "AcsInterceptor",
     "ActivatedPolicy",
+    "AgentScopedAsyncPolicyEvaluator",
     "ArtifactDiagnostic",
     "AsyncAcsInterceptor",
     "AsyncAcsLoopMismatchError",
@@ -771,9 +774,12 @@ class StreamSession:
                 raw_json = None
         elif isinstance(verdict, Mapping):
             try:
-                if "verdict" in verdict and "decision" not in verdict:
-                    unwrapped = HookVerdict.from_response_wire(verdict)
-                    raw_json = unwrapped.to_wire_json()
+                if "verdict" in verdict:
+                    _validate_extensions(verdict)
+                    inner = verdict["verdict"]
+                    if not isinstance(inner, Mapping):
+                        raise TypeError("hook response 'verdict' must be a JSON object")
+                    raw_json = json.dumps(inner, allow_nan=False)
                 else:
                     raw_json = json.dumps(verdict, allow_nan=False)
             except (TypeError, ValueError, RecursionError, RuntimeError):

@@ -270,9 +270,10 @@ fixtures and compatibility cases still match section 2.1.
 
 ## Generator compatibility
 
-The generator and runtime use lockstep version metadata. The generator's minimum
-SDK version is `0.4.0a4`, the first version containing the public Regorus authoring
-helper. Keep that floor unless a later generator change needs a newer SDK API.
+The generator and runtime use lockstep version metadata and the generator's
+`agent-control-spec` floor tracks the matching core release (`>=<version>,<next minor>`),
+enforced by `scripts/check-version-consistency.py` because the generator imports
+Agent Hooks 0.8 wire helpers and `agent_id` activation from the core SDK.
 Before any separate generator publication, the required SDK must be available
 from the package registry. Setting version metadata does not publish either package.
 

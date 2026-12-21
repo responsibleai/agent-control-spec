@@ -200,28 +200,28 @@ policy, and telemetry callbacks must be thread-safe. Unexpected worker
 exceptions are propagated to the awaiter and logged by exception type
 only, including after timeout; payloads and exception messages are not
 logged by the adapter. Context serialization happens before submission;
-serialization errors reach the caller/emitter without occupying a worker.
+serialization errors reach the caller without occupying a worker.
 
 Adapter denials and scope bypasses never enter the engine, so they
-produce Agent Hooks records but no engine telemetry events. An abandoned
+return a `HookVerdict` directly without emitting engine telemetry events. An abandoned
 call can later emit an engine decision of `allow` even though the host
 already denied it on timeout or cancellation. That event describes the
 evaluation, not what the host enforced.
 
 A sink may receive one session's decision events out of lifecycle order.
-Engine telemetry has no session/sequence fields; use the Agent Hooks
-record trail and its sequence numbers to reconstruct order and determine
+Engine telemetry has no session/sequence fields; use the host's own
+ordered audit trail to reconstruct lifecycle order and determine
 what the host enforced.
 
 ### Operation deadlines
 
-The emitter timeout bounds the caller's wait, not downstream execution.
-Configure finite deadlines before activation:
+A host-side `asyncio.wait_for` timeout bounds the caller's wait, not downstream
+execution. Configure finite deadlines before activation:
 
 - Bundled HTTP annotators accept a positive `timeout_ms` in their
   declaration, for example `timeout_ms: 1000`. A local HTTP regression
   checks that this returns `runtime_error:annotation_timeout` even with
-  the emitter timeout disabled.
+  no outer caller timeout.
 - Custom dispatchers own connect/read/overall deadlines and retry
   budgets. A thread wrapper cannot impose hard termination on them.
 - The bundled Rego runner reads `ACS_OPA_TIMEOUT_MS` at initialization
@@ -289,9 +289,8 @@ serialize) raise. A known unbound point returns
 `runtime_error:intervention_point_unknown`. Read
 `policy.intervention_points` or `policy.governs(point)` to inspect an
 activation's scope. These methods belong to `ActivatedPolicy`, not
-`AcsInterceptor`. When registering interceptors, either bind every point
-the emitter receives or use a dedicated emitter for each point, containing
-the controls that bind it.
+`AcsInterceptor`. When wiring controls in a host, either bind every point
+the host dispatches or configure `Scope.BOUND_POINTS_ONLY` on partial controls.
 
 The constructor, `activate`, and `from_memory` all accept
 `annotator_dispatcher`, `policy_dispatcher`, `telemetry_sink`,
@@ -305,7 +304,7 @@ The `AcsInterceptor` constructor applies the same limits while loading
 its manifest.
 
 `evaluate()` and `AcsInterceptor.intercept()` are synchronous. GIL
-release is not an asyncio yield, and the emitter's timeout cannot
+release is not an asyncio yield, and an outer caller timeout cannot
 preempt an inline synchronous call. Async services should use
 `AsyncAcsInterceptor` as described above and drain outstanding work at
 shutdown; cancelling the await does not stop the worker.
@@ -423,16 +422,16 @@ Repeated `aclose()` calls reuse cleanup and replay recorded failures, including
 startup failures, rather than silently treating them as success.
 
 The existing optional `RemotePolicyClient.open(path)` remains supported and
-returns full `Verdict` objects for advanced integrations. Hosts using
+returns full `HookVerdict` objects for advanced integrations. Hosts using
 the lower-level poller must supply those checks themselves. Keep the client
-or interceptor open for the application's lifetime. A later emitter/application
+or interceptor open for the application's lifetime. A later application
 await is not covered by the interceptor's final fence: re-evaluate if execution
-is deferred or another interceptor awaits afterwards.
+is deferred or another control awaits afterwards.
 Existing local constructors and interceptors are unchanged. For a local manifest,
 `ActivatedPolicy.activate(path)` is the native constructor: it runs first and
 raises the same native `ValueError`s. `remote_policy` YAML is recognized only
 after native loading fails and the file is regular remote configuration.
-Managed integration requires capability 1 in both packages; mixed older versions
+Managed integration requires capability 2 in both packages; mixed older versions
 fail explicitly for managed use while supported low-level optional imports stay
 usable. See the optional package's README for the version relationship.
 See the [contract and runnable remote-polling example](https://github.com/responsibleai/agent-control-spec/blob/main/examples/remote_policy/README.md)

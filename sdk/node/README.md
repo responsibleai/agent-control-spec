@@ -58,9 +58,12 @@ with no annotators makes no network call.
 `intercept` evaluates on a dedicated worker thread and returns a Promise,
 so a host deadline (for example `Promise.race` with a fail-closed timeout
 returning `{ decision: "deny", reason: "host_error:interceptor_timeout" }`)
-can preempt the engine and any async host dispatcher without blocking the
-event loop; `interceptSync` evaluates inline on the JS thread, which
-nothing can preempt. Pass trusted host identity via `{ agentId }` on
+can bound the caller's wait without blocking the event loop; `interceptSync`
+evaluates inline on the JS thread, which nothing can preempt. Note that a
+`Promise.race` timeout stops only the caller's wait, not an already-running
+native thread or async custom dispatcher: the evaluation keeps its
+`maxConcurrency` slot until it finishes, so custom dispatchers must enforce
+finite deadlines. Pass trusted host identity via `{ agentId }` on
 `AcsInterceptor` or `ActivatedPolicy`; untrusted request `agent` /
 `envelope.agent` fields are stripped before evaluation.
 

@@ -259,7 +259,9 @@ intervention_points:
             '{"verdict":{"decision":"allow"},"extensions":{"BadKey":{}}}'
         )
 
-    # StreamSession.record_verdict unwraps 0.8 response envelopes with extensions.
+    # StreamSession.record_verdict unwraps 0.8 response envelopes with extensions
+    # (including scalar §4.4 extension values and unknown outer keys per §4.5),
+    # and fails closed on malformed inner fields, null/newline/NaN/oversized extensions.
     session = StreamSession(response_tasks=["guard"])
     session.observe_text("model_generated", "abcd")
     session.record_verdict(
@@ -269,10 +271,24 @@ intervention_points:
         4,
         {
             "verdict": {"decision": "allow"},
-            "extensions": {"acme": {"checked": True}},
+            "decision": "ignored-unknown-outer-member",
+            "extensions": {"acme": {"checked": True}, "vendor": "v1"},
         },
     )
     assert session.advance("response") == 4
+
+    for bad_envelope in [
+        {"verdict": {"decision": "allow", "reason": None}},
+        {"verdict": {"decision": "allow"}, "extensions": None},
+        {"verdict": {"decision": "allow"}, "extensions": {"acme\n": {}}},
+        {"verdict": {"decision": "allow"}, "extensions": {"acme": {"x": float("nan")}}},
+        {"verdict": {"decision": "allow"}, "extensions": {"acme": "x" * 70_000}},
+    ]:
+        bad_session = StreamSession(response_tasks=["guard"])
+        bad_session.observe_text("model_generated", "abcd")
+        with pytest.raises(ValueError):
+            bad_session.record_verdict("guard", "model_generated", 0, 4, bad_envelope)
+        assert bad_session.advance("response") is None
 
 
 def test_local_pinned_async_interceptor_accepts_matching_agent_id():

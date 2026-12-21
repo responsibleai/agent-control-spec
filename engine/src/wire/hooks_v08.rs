@@ -129,8 +129,14 @@ pub fn parse_hook_request(
 /// Evaluates a prepared Agent Hooks 0.8 request and returns the schema-validated
 /// `{ "verdict": ... }` wire response JSON.
 ///
-/// Lossy/inexact JSON numbers and point mismatches fail closed with
-/// `runtime_error:request_invalid` without invoking `evaluate`.
+/// Lossy/inexact JSON numbers, non-0.8 `spec` values, and point mismatches fail
+/// closed with `runtime_error:request_invalid` without invoking `evaluate`.
+/// Under [`HookIdentity::StripAndInject`], `spec`-bearing requests are validated
+/// against the point's Agent Hooks 0.8 schema after stripping untrusted
+/// request-supplied identity, and only host-configured `agent_id` is injected.
+/// Bare snapshots without `spec` and [`HookIdentity::PreserveCallerPrepared`]
+/// skip full wire-request schema validation while still enforcing strict
+/// response projection.
 pub fn evaluate_hook_request<F>(
     prepared: PreparedHookRequest,
     identity: HookIdentity<'_>,
@@ -153,6 +159,14 @@ where
                 .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
         }
     };
+
+    let has_spec = obj.contains_key("spec");
+    if let Some(spec) = obj.get("spec") {
+        if spec.as_str() != Some(v08::SPEC_VERSION) {
+            return serialize_invalid_hook_request("request spec must be agent-hooks/0.8")
+                .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
+        }
+    }
 
     let point = match prepared.explicit_point {
         Some(expected) => {
@@ -179,31 +193,35 @@ where
             .and_then(v08::InterceptionPoint::from_wire)
         {
             Some(point) => point,
-            None => match missing_point {
-                MissingPointBehavior::BoundaryError => return Err(HookBoundaryError::MissingPoint),
-                MissingPointBehavior::FailClosedDeny => {
-                    return deny_hook_response(
-                        "runtime_error:intervention_point_unknown",
+            None => {
+                if has_spec {
+                    return serialize_invalid_hook_request(
                         "request is missing a valid Agent Hooks 0.8 interception_point",
                     )
                     .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
                 }
-            },
+                match missing_point {
+                    MissingPointBehavior::BoundaryError => {
+                        return Err(HookBoundaryError::MissingPoint);
+                    }
+                    MissingPointBehavior::FailClosedDeny => {
+                        return deny_hook_response(
+                            "runtime_error:intervention_point_unknown",
+                            "request is missing a valid Agent Hooks 0.8 interception_point",
+                        )
+                        .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
+                    }
+                }
+            }
         },
     };
 
-    if let Some(spec) = obj.get("spec") {
-        if spec.as_str() != Some(v08::SPEC_VERSION) {
-            return serialize_invalid_hook_request("request spec must be agent-hooks/0.8")
-                .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
-        }
-    }
-
     if let HookIdentity::StripAndInject(agent_id) = identity {
-        if obj.contains_key("spec") {
-            let mut wire_check = obj.clone();
-            apply_trusted_identity(&mut wire_check, None);
-            let serialized = serde_json::to_string(&Value::Object(wire_check))
+        // Strip untrusted request-supplied identity in place before validating
+        // and before injecting trusted host identity.
+        apply_trusted_identity(&mut obj, None);
+        if has_spec {
+            let serialized = serde_json::to_string(&obj)
                 .map_err(|e| HookBoundaryError::Serialization(e.to_string()))?;
             if v08::validate_wire_json(point.metadata().schema_root, &serialized).is_err() {
                 return serialize_invalid_hook_request(

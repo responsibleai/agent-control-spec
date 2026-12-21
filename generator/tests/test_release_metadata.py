@@ -118,15 +118,16 @@ def test_generator_version_drift_is_rejected(tmp_path):
 
 def test_floor_cannot_admit_sdk_without_authoring(tmp_path):
     module = copied_metadata(tmp_path)
+    core = module.read_versions()["sdk/python/pyproject.toml"]
+    expected_floor = module.sdk_requirement(core)
     path = tmp_path / "generator/pyproject.toml"
+    source = path.read_text(encoding="utf-8")
+    assert expected_floor in source
     path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "agent-control-spec>=0.4.0a4",
-            "agent-control-spec>=0.4.0a3",
-        ),
+        source.replace(expected_floor, "agent-control-spec>=0.4.0a3,<0.5", 1),
         encoding="utf-8",
     )
-    with pytest.raises(AssertionError, match="first authoring-enabled SDK"):
+    with pytest.raises(AssertionError, match="generator package must require"):
         module.read_versions()
 
 

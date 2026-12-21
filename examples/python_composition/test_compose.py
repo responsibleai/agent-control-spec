@@ -308,7 +308,7 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         # Nested dict args must deep-thaw without TypeError on MappingProxyType.
         nested_req = refund_request("nested-1", "A-1001", 150)
         nested_req["tool_call"]["args"]["metadata"] = {"channel": {"region": "us-east"}}
-        record = await refund(self.host, nested_req, self.ledger)
+        record = await self.host.evaluate(nested_req)
         self.assertTrue(record.proceeds)
         self.assertEqual(record.effective_args["amount"], 100)
         self.assertEqual(

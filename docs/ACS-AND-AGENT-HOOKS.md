@@ -194,14 +194,10 @@ conditions using the published packages.
 
 ## If your policies require approval
 
-Neither policy above requests approval. If you add a liftable deny, register
-a resolver only for decisions the application allows a reviewer to override.
-Without a resolver, that deny still blocks. With `run_all`, an ordinary deny
-from another control takes precedence and prevents approval from allowing
-the operation.
-
-Do not assume approval continues through later controls. The default
-`first_deny` profile uses `on_approval: stop`, which can skip them after an
-approval. `OnApproval.RESUME` continues that fold, but a standing deny still
-stops dispatch. Keep the profile explicit, and revalidate required constraints
-if an approval resolver changes the final arguments.
+Neither policy above requests approval. When an ACS rule uses `escalate`, ACS
+returns `decision: "deny"` with a `verdict.approval` offer (Agent Hooks 0.8).
+A host that does not handle approvals treats that verdict as a normal denial and
+blocks the action. If your host implements an approval workflow, ensure any
+ordinary deny from another control still takes precedence, keep the composition
+profile explicit, and re-evaluate required constraints if a reviewer modifies
+the final arguments.

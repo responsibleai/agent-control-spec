@@ -141,7 +141,7 @@ export interface HookVerdict {
 /** Agent Hooks 0.8 hook response envelope (`{ verdict: ... }`). */
 export interface HookResponse {
   readonly verdict: HookVerdict;
-  readonly extensions?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+  readonly extensions?: Readonly<Record<string, unknown>>;
 }
 
 /** Agent Hooks 0.8 `Model` descriptor carried on model-call requests. */
@@ -202,7 +202,7 @@ export interface PreToolCallRequest extends HookRequestBase {
 export interface PostToolCallRequest extends HookRequestBase {
   readonly interception_point: "post_tool_call";
   readonly tool_call: Readonly<Record<string, unknown>>;
-  readonly tool_result: ToolResult | Readonly<Record<string, unknown>>;
+  readonly tool_result: ToolResult;
 }
 
 export interface OutputRequest extends HookRequestBase {
@@ -267,21 +267,25 @@ function serializeOptionalLimits(limits: Readonly<Limits> | undefined): string |
 }
 
 const EXTENSION_KEY_RE = /^[a-z][a-z0-9_]*$/;
+const MAX_EXTENSIONS_BYTES = 65_536;
 
 function validateResponseExtensions(envelope: Record<string, unknown>): void {
-  if (envelope.extensions === undefined) {
+  if (!Object.prototype.hasOwnProperty.call(envelope, "extensions")) {
     return;
   }
   if (!isPlainRecord(envelope.extensions)) {
     throw new Error("native 0.8 response extensions must be an object");
   }
-  for (const [key, value] of Object.entries(envelope.extensions)) {
+  for (const key of Object.keys(envelope.extensions)) {
     if (!EXTENSION_KEY_RE.test(key)) {
       throw new Error(`native 0.8 response extension key is invalid: ${key}`);
     }
-    if (!isPlainRecord(value)) {
-      throw new Error(`native 0.8 response extension '${key}' must be an object`);
-    }
+  }
+  const serialized = serializeJsonStrict(envelope.extensions, "extensions");
+  if (Buffer.byteLength(serialized, "utf8") > MAX_EXTENSIONS_BYTES) {
+    throw new Error(
+      `native 0.8 response extensions exceed ${MAX_EXTENSIONS_BYTES} bytes`,
+    );
   }
 }
 
@@ -1452,7 +1456,7 @@ export class StreamSession {
     if (isPlainRecord(verdict)) {
       try {
         let candidate: unknown = verdict;
-        if ("verdict" in verdict && !("decision" in verdict)) {
+        if ("verdict" in verdict) {
           validateResponseExtensions(verdict);
           if (!isPlainRecord(verdict.verdict)) {
             throw new Error("response verdict must be an object");

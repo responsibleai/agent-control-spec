@@ -461,18 +461,23 @@ test("StreamSession.recordVerdict accepts valid response extensions and settles 
   ok.observeText("model_generated", "abcd");
   ok.recordVerdict("guard", "model_generated", 0, 4, {
     verdict: { decision: "allow" },
-    extensions: { acme: { checked: true } },
+    decision: "ignored-unknown-outer-member",
+    extensions: { acme: { checked: true }, vendor: "v1" },
     future_field: true,
   });
   assert.equal(ok.advance("response"), 4);
 
-  const bad = new StreamSession(config);
-  bad.observeText("model_generated", "abcd");
-  assert.throws(() =>
-    bad.recordVerdict("guard", "model_generated", 0, 4, {
-      verdict: { decision: "allow" },
-      extensions: { BadKey: {} },
-    }),
-  );
-  assert.equal(bad.advance("response"), null);
+  for (const badEnvelope of [
+    { verdict: { decision: "allow" }, extensions: { BadKey: {} } },
+    { verdict: { decision: "allow" }, extensions: null },
+    { verdict: { decision: "allow" }, extensions: { acme: { x: Number.NaN } } },
+    { verdict: { decision: "allow" }, extensions: { acme: "x".repeat(70_000) } },
+  ]) {
+    const bad = new StreamSession(config);
+    bad.observeText("model_generated", "abcd");
+    assert.throws(() =>
+      bad.recordVerdict("guard", "model_generated", 0, 4, badEnvelope),
+    );
+    assert.equal(bad.advance("response"), null);
+  }
 });
