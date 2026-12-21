@@ -380,8 +380,8 @@ def test_a_guarded_tool_point_is_smoke_evaluated_with_no_catalog(monkeypatch, tm
     seen: list[str] = []
     original = validation_module._contexts_for
 
-    def record(point, builder, tool_names):
-        contexts = original(point, builder, tool_names)
+    def record(point, tool_names):
+        contexts = original(point, tool_names)
         seen.extend([point] * len(contexts))
         return contexts
 

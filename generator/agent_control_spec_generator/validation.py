@@ -190,6 +190,7 @@ def smoke_evaluate(
             manifest_yaml,
             _bundles(rego, slug),
             annotator_dispatcher=_NullAnnotator(),
+            agent_id="acs-generator",
         )
     except (RuntimeError, ValueError) as exc:
         raise ValidationError(f"generated policy failed to activate: {exc}") from exc
