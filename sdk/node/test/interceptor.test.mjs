@@ -454,33 +454,25 @@ intervention_points:
 test("StreamSession.recordVerdict accepts valid response extensions and settles on invalid extensions", () => {
   const { StreamSession } = require("../dist/index.js");
   const config = {
-    tracks: ["content"],
-    tasks: {
-      guard: {
-        source_type: "content",
-        tracks: ["content"],
-        chunk_size: 4,
-        overlap: 0,
-        fail_closed_on: ["deny"],
-      },
-    },
+    safetyLevel: "blocking",
+    responseTasks: ["guard"],
   };
   const ok = new StreamSession(config);
-  ok.append("content", "abcd");
-  ok.recordVerdict("guard", "content", 0, 4, {
+  ok.observeText("model_generated", "abcd");
+  ok.recordVerdict("guard", "model_generated", 0, 4, {
     verdict: { decision: "allow" },
     extensions: { acme: { checked: true } },
     future_field: true,
   });
-  assert.equal(ok.advance("content"), 4);
+  assert.equal(ok.advance("response"), 4);
 
   const bad = new StreamSession(config);
-  bad.append("content", "abcd");
+  bad.observeText("model_generated", "abcd");
   assert.throws(() =>
-    bad.recordVerdict("guard", "content", 0, 4, {
+    bad.recordVerdict("guard", "model_generated", 0, 4, {
       verdict: { decision: "allow" },
       extensions: { BadKey: {} },
     }),
   );
-  assert.equal(bad.advance("content"), null);
+  assert.equal(bad.advance("response"), null);
 });

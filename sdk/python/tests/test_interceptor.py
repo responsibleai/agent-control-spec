@@ -260,24 +260,11 @@ intervention_points:
         )
 
     # StreamSession.record_verdict unwraps 0.8 response envelopes with extensions.
-    session = StreamSession(
-        {
-            "tracks": ["content"],
-            "tasks": {
-                "guard": {
-                    "source_type": "content",
-                    "tracks": ["content"],
-                    "chunk_size": 4,
-                    "overlap": 0,
-                    "fail_closed_on": ["deny"],
-                }
-            },
-        }
-    )
-    session.append("content", "abcd")
+    session = StreamSession(response_tasks=["guard"])
+    session.observe_text("model_generated", "abcd")
     session.record_verdict(
         "guard",
-        "content",
+        "model_generated",
         0,
         4,
         {
@@ -285,7 +272,7 @@ intervention_points:
             "extensions": {"acme": {"checked": True}},
         },
     )
-    assert session.advance("content") == 4
+    assert session.advance("response") == 4
 
 
 def test_local_pinned_async_interceptor_accepts_matching_agent_id():
