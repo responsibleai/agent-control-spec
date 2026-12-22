@@ -72,13 +72,6 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _parse_ijson_int(token: str) -> int:
-    value = int(token)
-    if value < -_MAX_SAFE_INT or value > _MAX_SAFE_INT:
-        raise ValueError(f"JSON integer outside I-JSON safe range: {token}")
-    return value
-
-
 def _parse_ijson_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
@@ -91,7 +84,6 @@ def _parse_ijson_float(token: str) -> float:
 def _loads_strict_json(raw: str) -> Any:
     return json.loads(
         raw,
-        parse_int=_parse_ijson_int,
         parse_float=_parse_ijson_float,
         parse_constant=_reject_non_finite_constant,
         object_pairs_hook=_reject_duplicate_keys,

@@ -254,6 +254,15 @@ intervention_points:
     )
     assert response.verdict.result_labels == ("pii",)
     assert response.extensions == {"acme": {"trace": 1}}
+    # 64-bit integer IDs preserved verbatim in native transforms must not raise.
+    big_id = 1 << 60
+    big_verdict = HookVerdict.from_response_json(
+        f'{{"verdict":{{"decision":"transform","transform":{{"args":{{"customer_id":{big_id},"amount":100}}}}}}}}'
+    )
+    assert big_verdict.decision is Decision.TRANSFORM
+    assert big_verdict.transform is not None
+    assert big_verdict.transform["args"]["customer_id"] == big_id
+
     with pytest.raises(ValueError):
         HookVerdict.from_response_json(
             '{"verdict":{"decision":"allow"},"extensions":{"BadKey":{}}}'
