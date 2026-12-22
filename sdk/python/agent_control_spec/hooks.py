@@ -12,9 +12,11 @@ replacements (for example ``{"args": ...}`` at ``pre_tool_call`` or
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final
@@ -22,6 +24,7 @@ from typing import Any, Final
 AGENT_HOOKS_SPEC: Final[str] = "agent-hooks/0.8"
 _EXTENSION_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\A[a-z][a-z0-9_]*\Z")
 _MAX_EXTENSIONS_BYTES: Final[int] = 65_536
+_MAX_SAFE_INT: Final[int] = (1 << 53) - 1
 
 
 class InterceptionPoint(str, Enum):
@@ -69,12 +72,59 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _parse_ijson_int(token: str) -> int:
+    value = int(token)
+    if value < -_MAX_SAFE_INT or value > _MAX_SAFE_INT:
+        raise ValueError(f"JSON integer outside I-JSON safe range: {token}")
+    return value
+
+
+def _parse_ijson_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON number: {token}")
+    if Decimal(token) != Decimal(str(value)):
+        raise ValueError(f"inexact JSON number: {token}")
+    return value
+
+
 def _loads_strict_json(raw: str) -> Any:
     return json.loads(
         raw,
+        parse_int=_parse_ijson_int,
+        parse_float=_parse_ijson_float,
         parse_constant=_reject_non_finite_constant,
         object_pairs_hook=_reject_duplicate_keys,
     )
+
+
+def _check_ijson_value(value: Any) -> None:
+    if value is None or isinstance(value, bool):
+        return
+    if isinstance(value, int):
+        if value < -_MAX_SAFE_INT or value > _MAX_SAFE_INT:
+            raise ValueError("integer outside I-JSON safe range")
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("non-finite float in JSON value")
+        return
+    if isinstance(value, str):
+        # Reject lone UTF-16 surrogates per RFC 7493 / Agent Hooks 0.8 §5.5.
+        value.encode("utf-8")
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("JSON object keys must be strings")
+            key.encode("utf-8")
+            _check_ijson_value(item)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _check_ijson_value(item)
+        return
+    raise TypeError(f"value of type {type(value).__name__} is not valid JSON")
 
 
 def _freeze_json_value(value: Any) -> Any:
@@ -170,8 +220,10 @@ def _validate_extensions(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
             raise ValueError(
                 f"hook response extension key {key!r} must match ^[a-z][a-z0-9_]*$"
             )
+    thawed = _thaw_json_value(raw_ext)
+    _check_ijson_value(thawed)
     serialized = json.dumps(
-        _thaw_json_value(raw_ext), allow_nan=False, separators=(",", ":")
+        thawed, allow_nan=False, ensure_ascii=False, separators=(",", ":")
     )
     if len(serialized.encode("utf-8")) > _MAX_EXTENSIONS_BYTES:
         raise ValueError(

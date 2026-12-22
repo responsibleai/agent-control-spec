@@ -179,6 +179,11 @@ where
                     )
                     .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
                 }
+            } else if has_spec {
+                // Agent Hooks 0.8 §4.1 requires `interception_point` on wire requests;
+                // only bare snapshots without `spec` synthesize it from explicit_point.
+                return serialize_invalid_hook_request("request is missing interception_point")
+                    .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
             } else {
                 obj.insert(
                     "interception_point".to_string(),
@@ -193,26 +198,18 @@ where
             .and_then(v08::InterceptionPoint::from_wire)
         {
             Some(point) => point,
-            None => {
-                if has_spec {
-                    return serialize_invalid_hook_request(
+            None => match missing_point {
+                MissingPointBehavior::BoundaryError => {
+                    return Err(HookBoundaryError::MissingPoint);
+                }
+                MissingPointBehavior::FailClosedDeny => {
+                    return deny_hook_response(
+                        "runtime_error:intervention_point_unknown",
                         "request is missing a valid Agent Hooks 0.8 interception_point",
                     )
                     .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
                 }
-                match missing_point {
-                    MissingPointBehavior::BoundaryError => {
-                        return Err(HookBoundaryError::MissingPoint);
-                    }
-                    MissingPointBehavior::FailClosedDeny => {
-                        return deny_hook_response(
-                            "runtime_error:intervention_point_unknown",
-                            "request is missing a valid Agent Hooks 0.8 interception_point",
-                        )
-                        .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
-                    }
-                }
-            }
+            },
         },
     };
 

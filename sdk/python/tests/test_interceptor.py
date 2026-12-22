@@ -258,6 +258,18 @@ intervention_points:
         HookVerdict.from_response_json(
             '{"verdict":{"decision":"allow"},"extensions":{"BadKey":{}}}'
         )
+    with pytest.raises(ValueError):
+        HookResponse.from_json(
+            '{"verdict":{"decision":"transform","transform":{"args":{"x":1.0000000000000000001}}},"extensions":{"acme":{"trace":1}}}'
+        )
+    with pytest.raises(ValueError):
+        HookResponse.from_wire(
+            {"verdict": {"decision": "allow"}, "extensions": {"acme": {"n": 2**53}}}
+        )
+    with pytest.raises(ValueError):
+        HookResponse.from_wire(
+            {"verdict": {"decision": "allow"}, "extensions": {"acme": "\ud800"}}
+        )
 
     # StreamSession.record_verdict unwraps 0.8 response envelopes with extensions
     # (including scalar §4.4 extension values and unknown outer keys per §4.5),

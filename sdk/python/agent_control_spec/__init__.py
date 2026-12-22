@@ -210,10 +210,10 @@ def _normalize_perf_telemetry(value: str | None) -> str:
 
 
 class AcsInterceptor:
-    """agent-hooks interceptor over the Agent Control Specification runtime.
+    """Synchronous Agent Hooks 0.8 interceptor over the ACS runtime.
 
-    Register an instance with any agent-hooks host emitter. The manifest
-    is loaded once at construction.
+    The manifest is loaded once at construction. Call :meth:`intercept`
+    with an Agent Hooks 0.8 request mapping to receive a :class:`HookVerdict`.
 
     This is synchronous: GIL release does not yield the calling event
     loop. Async hosts should use :class:`AsyncAcsInterceptor` instead.

@@ -82,7 +82,7 @@ Linux developer laptop), so the ceiling is roughly 3 to 4 evaluations per second
 per process; measure your own host. Use async entry and close
 on the same owner loop; synchronous remote evaluation/introspection is an error.
 The final snapshot check occurs after the interceptor's last await, but does not
-cover a later application or emitter await. Re-evaluate if execution is deferred.
+cover a later application await. Re-evaluate if execution is deferred.
 
 Customers can pass `RemotePolicyFileLoader(registry=..., source_factory=...,
 poller_factory=...)` as trusted `remote_loader=` to `activate`. Factories are
@@ -239,7 +239,7 @@ arbitrary and uses the same `remote_policy` schema as the templates.
 
 The API must return the [standard v1 envelope](../../docs/remote-policy-contract.md#http-request-and-response)
 with the manifest and inline bundles accepted by ACS; it does not require a
-customer-written parser. Evaluation returns the existing agent-hooks `Verdict`.
+customer-written parser. Evaluation returns the native Agent Hooks 0.8 `HookVerdict`.
 Apply it inside the open context. Do not await between an allow and the protected
 action; re-evaluate if execution is deferred. The client checks that the policy
 is still current after evaluation and blocks stale results.

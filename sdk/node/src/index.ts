@@ -215,7 +215,12 @@ export interface AgentShutdownRequest extends HookRequestBase {
   readonly summary: Readonly<Record<string, unknown>>;
 }
 
-/** Any Agent Hooks 0.8 request object accepted by ACS. */
+/** Bare ACS snapshot without an Agent Hooks `spec` envelope. */
+export type BareSnapshotRequest = Readonly<Record<string, unknown>> & {
+  readonly spec?: undefined;
+};
+
+/** Any Agent Hooks 0.8 request object (or bare snapshot) accepted by ACS. */
 export type HookRequest =
   | AgentStartupRequest
   | InputRequest
@@ -225,7 +230,7 @@ export type HookRequest =
   | PostToolCallRequest
   | OutputRequest
   | AgentShutdownRequest
-  | Readonly<Record<string, unknown>>;
+  | BareSnapshotRequest;
 
 /** Interceptor contract implemented by {@link AcsInterceptor}. */
 export interface Interceptor {
@@ -268,9 +273,48 @@ function serializeOptionalLimits(limits: Readonly<Limits> | undefined): string |
 
 const EXTENSION_KEY_RE = /^[a-z][a-z0-9_]*$/;
 const MAX_EXTENSIONS_BYTES = 65_536;
+const LONE_SURROGATE_RE =
+  /(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:[^\uDC00-\uDFFF]|$)/;
+
+function assertIJsonValue(value: unknown, label: string): void {
+  if (value === null || typeof value === "boolean") {
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`${label} contains a non-finite number`);
+    }
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new Error(`${label} contains an integer outside I-JSON safe range`);
+    }
+    return;
+  }
+  if (typeof value === "string") {
+    if (LONE_SURROGATE_RE.test(value)) {
+      throw new Error(`${label} contains a lone UTF-16 surrogate`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertIJsonValue(item, label);
+    }
+    return;
+  }
+  if (isPlainRecord(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (LONE_SURROGATE_RE.test(k)) {
+        throw new Error(`${label} contains a lone UTF-16 surrogate key`);
+      }
+      assertIJsonValue(v, label);
+    }
+    return;
+  }
+  throw new Error(`${label} contains a non-JSON value`);
+}
 
 function validateResponseExtensions(envelope: Record<string, unknown>): void {
-  if (!Object.prototype.hasOwnProperty.call(envelope, "extensions")) {
+  if (envelope.extensions === undefined) {
     return;
   }
   if (!isPlainRecord(envelope.extensions)) {
@@ -281,6 +325,7 @@ function validateResponseExtensions(envelope: Record<string, unknown>): void {
       throw new Error(`native 0.8 response extension key is invalid: ${key}`);
     }
   }
+  assertIJsonValue(envelope.extensions, "extensions");
   const serialized = serializeJsonStrict(envelope.extensions, "extensions");
   if (Buffer.byteLength(serialized, "utf8") > MAX_EXTENSIONS_BYTES) {
     throw new Error(

@@ -424,4 +424,45 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
             "{invalid_wire}"
         );
     }
+
+    // A spec-bearing request missing interception_point fails closed even when
+    // an explicit point is passed; an unknown point name without an explicit
+    // point retains runtime_error:intervention_point_unknown per SPECIFICATION.md.
+    let missing_point_wire = parse_hook_request(
+        r#"{"spec":"agent-hooks/0.8","timestamp":"2026-01-01T00:00:00Z","input":{"role":"user","content":"hi"}}"#,
+        Some("input"),
+    )
+    .unwrap();
+    let missing_resp = evaluate_hook_request(
+        missing_point_wire,
+        HookIdentity::StripAndInject(None),
+        MissingPointBehavior::FailClosedDeny,
+        PointMismatchBehavior::FailClosedDeny,
+        |_, _| panic!("dispatcher must not run when spec-bearing request omits interception_point"),
+    )
+    .unwrap();
+    let missing_parsed: JsonValue = serde_json::from_str(&missing_resp).unwrap();
+    assert_eq!(
+        missing_parsed["verdict"]["reason"],
+        "runtime_error:request_invalid"
+    );
+
+    let unknown_point_wire = parse_hook_request(
+        r#"{"spec":"agent-hooks/0.8","timestamp":"2026-01-01T00:00:00Z","interception_point":"typo","input":{"role":"user","content":"hi"}}"#,
+        None,
+    )
+    .unwrap();
+    let unknown_resp = evaluate_hook_request(
+        unknown_point_wire,
+        HookIdentity::StripAndInject(None),
+        MissingPointBehavior::FailClosedDeny,
+        PointMismatchBehavior::FailClosedDeny,
+        |_, _| panic!("dispatcher must not run on unknown interception_point"),
+    )
+    .unwrap();
+    let unknown_parsed: JsonValue = serde_json::from_str(&unknown_resp).unwrap();
+    assert_eq!(
+        unknown_parsed["verdict"]["reason"],
+        "runtime_error:intervention_point_unknown"
+    );
 }

@@ -94,7 +94,9 @@ class SdkTests(unittest.TestCase):
                     ctx["interception_point"] = point
                 verdict = interceptor.intercept(ctx)
                 self.assertEqual(verdict.decision, Decision.DENY)
-                self.assertEqual(verdict.reason, "runtime_error:request_invalid")
+                self.assertEqual(
+                    verdict.reason, "runtime_error:intervention_point_unknown"
+                )
 
     def test_sdk_readme_python_blocks(self):
         readme = (ROOT / "sdk/python/README.md").read_text()

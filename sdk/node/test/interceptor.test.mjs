@@ -467,10 +467,20 @@ test("StreamSession.recordVerdict accepts valid response extensions and settles 
   });
   assert.equal(ok.advance("response"), 4);
 
+  const okUndefExt = new StreamSession(config);
+  okUndefExt.observeText("model_generated", "abcd");
+  okUndefExt.recordVerdict("guard", "model_generated", 0, 4, {
+    verdict: { decision: "allow" },
+    extensions: undefined,
+  });
+  assert.equal(okUndefExt.advance("response"), 4);
+
   for (const badEnvelope of [
     { verdict: { decision: "allow" }, extensions: { BadKey: {} } },
     { verdict: { decision: "allow" }, extensions: null },
     { verdict: { decision: "allow" }, extensions: { acme: { x: Number.NaN } } },
+    { verdict: { decision: "allow" }, extensions: { acme: { n: Number.MAX_SAFE_INTEGER + 1 } } },
+    { verdict: { decision: "allow" }, extensions: { acme: "\uD800" } },
     { verdict: { decision: "allow" }, extensions: { acme: "x".repeat(70_000) } },
   ]) {
     const bad = new StreamSession(config);
