@@ -17,11 +17,13 @@ use agent_control_spec::dispatchers::{
 use agent_control_spec::policy::PreparedPolicyInvocation;
 use agent_control_spec::runtime::PolicyDispatcher;
 use agent_control_spec::telemetry::{NoopTelemetrySink, TelemetryEvent, TelemetrySink};
-use agent_control_spec::wire;
+use agent_control_spec::wire::{
+    self, HookBoundaryError, HookIdentity, MissingPointBehavior, PointMismatchBehavior,
+};
 use agent_control_spec::{
     ActivatedPolicy, InMemoryRegoBundle, InterceptionPoint, Limits, Manifest, Runtime,
     RuntimeError, SafetyLevel, SegmentOutcome, StreamError, StreamSession, StreamSessionConfig,
-    StreamSourceType, StreamSpan, StreamTrack, Verdict, SUPPORTED_VERSIONS,
+    StreamSourceType, StreamSpan, StreamTrack, SUPPORTED_VERSIONS,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -442,9 +444,17 @@ fn resolve_limits(limits: Option<Py<PyAny>>) -> PyResult<Limits> {
     })
 }
 
+fn hook_boundary_err(error: HookBoundaryError) -> PyErr {
+    match error {
+        HookBoundaryError::Serialization(detail) => PyRuntimeError::new_err(detail),
+        other => PyValueError::new_err(other.to_string()),
+    }
+}
+
 #[pyclass(frozen)]
 struct RuntimeHandle {
     runtime: Runtime,
+    agent_id: Option<String>,
 }
 
 /// Build a runtime handle from a manifest path.
@@ -453,7 +463,7 @@ struct RuntimeHandle {
 /// annotators, `BindingPolicyDispatcher` for Rego/Cedar/test policies,
 /// no-op telemetry, `PerfTelemetry::Off`, and the engine's default
 /// resource caps. Host-supplied callbacks, a `perf_telemetry` other
-/// than "off", and a `limits` mapping replace them.
+/// than "off", a `limits` mapping, and a trusted `agent_id` replace them.
 #[pyfunction]
 #[pyo3(signature = (
     manifest_path,
@@ -462,7 +472,9 @@ struct RuntimeHandle {
     telemetry_sink = None,
     perf_telemetry = "off",
     limits = None,
+    agent_id = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn interceptor_new(
     py: Python<'_>,
     manifest_path: &str,
@@ -471,7 +483,9 @@ fn interceptor_new(
     telemetry_sink: Option<Py<PyAny>>,
     perf_telemetry: &str,
     limits: Option<Py<PyAny>>,
+    agent_id: Option<String>,
 ) -> PyResult<RuntimeHandle> {
+    wire::validate_agent_id(agent_id.as_deref()).map_err(hook_boundary_err)?;
     let manifest_path = manifest_path.to_string();
     let perf = wire::parse_perf_telemetry(perf_telemetry)
         .map_err(|e| PyValueError::new_err(format!("{e}")))?;
@@ -500,28 +514,26 @@ fn interceptor_new(
         )
         .map_err(|e| PyRuntimeError::new_err(format!("{e}")))
     })?;
-    Ok(RuntimeHandle { runtime })
+    Ok(RuntimeHandle { runtime, agent_id })
 }
 
-/// Evaluate one agent context (JSON object per AGENT-HOOKS-0.1 §4) and
-/// return the verdict as wire JSON.
+/// Evaluate one Agent Hooks 0.8 request object and return the schema-validated
+/// `{ "verdict": ... }` response as wire JSON.
 #[pyfunction]
 fn intercept(py: Python<'_>, handle: &RuntimeHandle, context_json: &str) -> PyResult<String> {
-    let snapshot: Value = serde_json::from_str(context_json)
-        .map_err(|e| PyValueError::new_err(format!("context_json does not parse: {e}")))?;
-    if !snapshot.is_object() {
-        return Err(PyValueError::new_err("context_json must be a JSON object"));
-    }
-    // Evaluation must not hold the GIL. A manifest whose annotators are
-    // `llm`, `endpoint` or `classifier` performs a blocking HTTP request
-    // inside this call, and annotators on a point are dispatched in
-    // sequence, so holding it stops every other thread in the process for
-    // the sum of those round trips rather than for this one request. A
-    // host dispatcher written in Python re-acquires through
-    // `Python::attach`, which is what `policy_evaluate` already relies on.
-    let verdict = py.detach(move || handle.runtime.evaluate(&snapshot).verdict);
-    serde_json::to_string(&verdict)
-        .map_err(|e| PyRuntimeError::new_err(format!("verdict serialization failed: {e}")))
+    let prepared = wire::parse_hook_request(context_json, None).map_err(hook_boundary_err)?;
+    let agent_id = handle.agent_id.clone();
+    // Evaluation and 0.8 response projection must not hold the GIL.
+    py.detach(move || {
+        wire::evaluate_hook_request(
+            prepared,
+            HookIdentity::StripAndInject(agent_id.as_deref()),
+            MissingPointBehavior::FailClosedDeny,
+            PointMismatchBehavior::FailClosedDeny,
+            |_point, snapshot| handle.runtime.evaluate(&snapshot),
+        )
+    })
+    .map_err(hook_boundary_err)
 }
 
 // Fully qualified, so the type's `__module__` is importable. A bare
@@ -748,6 +760,7 @@ fn validate_artifacts_diagnostics(manifest_yaml: &str, bundles_json: &str) -> Py
 #[pyclass(frozen)]
 struct PolicyHandle {
     policy: ActivatedPolicy,
+    agent_id: Option<String>,
 }
 
 /// Activate the manifest at `manifest_path`, readying every policy it
@@ -770,7 +783,9 @@ struct PolicyHandle {
     telemetry_sink = None,
     perf_telemetry = "off",
     limits = None,
+    agent_id = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn policy_activate(
     py: Python<'_>,
     manifest_path: &str,
@@ -779,7 +794,9 @@ fn policy_activate(
     telemetry_sink: Option<Py<PyAny>>,
     perf_telemetry: &str,
     limits: Option<Py<PyAny>>,
+    agent_id: Option<String>,
 ) -> PyResult<PolicyHandle> {
+    wire::validate_agent_id(agent_id.as_deref()).map_err(hook_boundary_err)?;
     let manifest_path = manifest_path.to_string();
     let telemetry =
         resolve_telemetry_sink(telemetry_sink).unwrap_or_else(|| Arc::new(NoopTelemetrySink));
@@ -806,7 +823,7 @@ fn policy_activate(
         .map_err(|e| PyRuntimeError::new_err(format!("{e}")))?;
         ActivatedPolicy::activate(runtime).map_err(|e| PyRuntimeError::new_err(format!("{e}")))
     })?;
-    Ok(PolicyHandle { policy })
+    Ok(PolicyHandle { policy, agent_id })
 }
 
 /// Activate a manifest and its Rego, both supplied as values rather
@@ -833,7 +850,9 @@ fn policy_activate(
     telemetry_sink = None,
     perf_telemetry = "off",
     limits = None,
+    agent_id = None,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn policy_activate_from_memory(
     py: Python<'_>,
     manifest_yaml: &str,
@@ -843,7 +862,9 @@ fn policy_activate_from_memory(
     telemetry_sink: Option<Py<PyAny>>,
     perf_telemetry: &str,
     limits: Option<Py<PyAny>>,
+    agent_id: Option<String>,
 ) -> PyResult<PolicyHandle> {
+    wire::validate_agent_id(agent_id.as_deref()).map_err(hook_boundary_err)?;
     let bundles: std::collections::BTreeMap<String, InMemoryRegoBundle> =
         serde_json::from_str(bundles_json)
             .map_err(|e| PyValueError::new_err(format!("bundles do not parse: {e}")))?;
@@ -872,20 +893,20 @@ fn policy_activate_from_memory(
             other => PyRuntimeError::new_err(format!("{other}")),
         })
     })?;
-    Ok(PolicyHandle { policy })
+    Ok(PolicyHandle { policy, agent_id })
 }
 
-/// Evaluate one intervention point against an activated policy and
-/// return the verdict as wire JSON.
+/// Evaluate one Agent Hooks 0.8 intervention point against an activated
+/// policy and return the schema-validated `{ "verdict": ... }` response as
+/// wire JSON.
 ///
-/// `point` is an agent-hooks intervention point name, such as ``input``
-/// or ``pre_tool_call``. `context_json` is the agent context object
-/// (AGENT-HOOKS-0.1 §4).
+/// `point` is an Agent Hooks 0.8 interception point name, such as ``input``
+/// or ``pre_tool_call``. `context_json` is the 0.8 request object.
 ///
 /// A policy that does not bind `point` does not raise: it fails closed
 /// with a ``runtime_error:*`` deny, exactly as every other evaluation
-/// failure does. An unknown point name is a boundary problem and
-/// raises.
+/// failure does. An unknown point name or malformed JSON is a boundary
+/// problem and raises.
 #[pyfunction]
 fn policy_evaluate(
     py: Python<'_>,
@@ -893,22 +914,28 @@ fn policy_evaluate(
     point: &str,
     context_json: &str,
 ) -> PyResult<String> {
-    let point: InterceptionPoint = point
-        .parse()
-        .map_err(|_| PyValueError::new_err(format!("unknown intervention point '{point}'")))?;
-    let snapshot: Value = serde_json::from_str(context_json)
-        .map_err(|e| PyValueError::new_err(format!("context_json does not parse: {e}")))?;
-    if !snapshot.is_object() {
-        return Err(PyValueError::new_err("context_json must be a JSON object"));
-    }
-    // Evaluation is pure Rust over data already copied out of Python, so
-    // the GIL is released for it. Without this, threads calling
-    // `evaluate` would serialize on the interpreter even though the
-    // engine itself is `Sync` and holds no Python state.
+    let prepared =
+        wire::parse_hook_request(context_json, Some(point)).map_err(hook_boundary_err)?;
     let policy = handle.policy.clone();
-    let verdict = py.detach(move || policy.evaluate(point, snapshot).verdict);
-    serde_json::to_string(&verdict)
-        .map_err(|e| PyRuntimeError::new_err(format!("verdict serialization failed: {e}")))
+    let agent_id = handle.agent_id.clone();
+    // Evaluation and 0.8 projection are pure Rust over data already copied out
+    // of Python, so the GIL is released for the full call.
+    py.detach(move || {
+        wire::evaluate_hook_request(
+            prepared,
+            HookIdentity::StripAndInject(agent_id.as_deref()),
+            MissingPointBehavior::BoundaryError,
+            PointMismatchBehavior::FailClosedDeny,
+            |v08_point, snapshot| {
+                let parsed: InterceptionPoint = v08_point
+                    .as_str()
+                    .parse()
+                    .expect("Agent Hooks 0.8 point matches InterceptionPoint");
+                policy.evaluate(parsed, snapshot)
+            },
+        )
+    })
+    .map_err(hook_boundary_err)
 }
 
 /// The intervention points this policy version binds, in manifest
@@ -1047,26 +1074,24 @@ fn stream_record_outcome(
         .map_err(stream_err)
 }
 
-/// Record a wire-shaped agent-hooks verdict for one span under one
-/// task. The verdict text is deserialized with the same grammar the
-/// runtime uses, so a shape AGENT-HOOKS-0.1 section 5 does not admit
-/// fails closed here rather than clearing the span.
+/// Validate and record an Agent Hooks 0.8 verdict object for one span under
+/// one task. Passing `None` or a malformed verdict settles the session closed
+/// with `host_error:verdict_invalid` and raises `ValueError`.
 #[pyfunction]
+#[pyo3(signature = (handle, task, source_type, start, end, verdict_json = None))]
 fn stream_record_verdict(
     handle: &StreamSessionHandle,
     task: &str,
     source_type: &str,
     start: u32,
     end: u32,
-    verdict_json: &str,
+    verdict_json: Option<&str>,
 ) -> PyResult<()> {
     let source_type = StreamSourceType::parse(source_type).map_err(stream_err)?;
     let span = StreamSpan::new(source_type, start, end).map_err(stream_err)?;
-    let verdict: Verdict = serde_json::from_str(verdict_json)
-        .map_err(|e| PyValueError::new_err(format!("verdict_json does not parse: {e}")))?;
     let mut session = locked(handle.inner.lock())?;
     session
-        .record_verdict(task, &span, &verdict)
+        .record_verdict_v08(task, &span, verdict_json)
         .map_err(stream_err)
 }
 
@@ -1257,6 +1282,13 @@ fn parse_rego_ast(py: Python<'_>, source: &str) -> PyResult<String> {
     })
 }
 
+/// Validate a policy-internal `$target` transform path using the authoritative
+/// Agent Hooks parser (Python authoring support, not a wire capability).
+#[pyfunction]
+fn validate_transform_path(path: &str) -> PyResult<()> {
+    wire::validate_transform_path(path).map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RuntimeHandle>()?;
@@ -1293,6 +1325,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(merge_manifests, m)?)?;
     m.add_function(wrap_pyfunction!(supported_manifest_versions, m)?)?;
     m.add_function(wrap_pyfunction!(parse_rego_ast, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_transform_path, m)?)?;
     m.add("REGORUS_AST_VERSION", "0.12.0")?;
     Ok(())
 }

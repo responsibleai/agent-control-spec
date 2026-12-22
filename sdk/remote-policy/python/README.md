@@ -71,20 +71,30 @@ The service must implement the existing [v1 response contract](../../../docs/rem
 an ACS manifest and its inline Rego bundles, not a deployment-specific payload.
 
 ```python
-from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
+import asyncio
+from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor, HookVerdict
 
 policy = ActivatedPolicy.activate("policies.yaml")
 
 
-async def serve(emitter) -> None:
+async def main(app) -> None:
+    # Open AsyncAcsInterceptor once for the application's lifetime.
     async with AsyncAcsInterceptor(policy) as control:
-        emitter.register(control, control.name)
-        # Emit host-owned contexts and consume the emitter's enforced target.
+        await app.run(control)
+
+
+async def guard(control, request, *, agent_id: str | None = None) -> HookVerdict:
+    try:
+        return await asyncio.wait_for(
+            control.intercept(request, agent_id=agent_id), timeout=5.0
+        )
+    except TimeoutError:
+        return HookVerdict.deny(reason="host_error:interceptor_timeout")
 ```
 
 Keep the context open for the application's lifetime, not once per operation.
-Pass the existing host-owned agent-hooks context and apply the native ACS
-`Verdict` (`allow`, `deny`, or `transform`); the SDK does not execute actions.
+Pass the host-owned Agent Hooks 0.8 request and apply the native ACS
+`HookVerdict` (`allow`, `deny`, or `transform`); the SDK does not execute actions.
 Do not await between an allow and its protected action. If execution is deferred,
 re-evaluate. The library checks the current policy before **and after** isolated
 evaluation. A snapshot-bound completion carries that gate across the backend task;
@@ -107,7 +117,7 @@ telemetry it cannot honor. Synchronous remote evaluation/introspection raises
 `ManagedPolicyUsageError`; pre-READY use is an error, while closing/closed use
 denies. Closing a pending call returns a closed deny unless its caller itself
 requested cancellation. Failed snapshot freshness remains a typed unavailable
-failure, converted to a fail-closed host error by the emitter.
+failure that the host must handle fail-closed (never executing the action).
 A failed startup remains a pre-READY usage error rather than a reusable closed
 interceptor; create a fresh activation for another attempt.
 Closing while entry is still starting raises `ManagedPolicyUsageError`, not
@@ -121,8 +131,8 @@ running until that work actually drains. Repeated `aclose()` calls reuse owned
 cleanup and replay recorded failures, including startup failures; they do not
 silently turn failed cleanup into success.
 
-This final check does not make a later emitter/application await atomic with the
-effect. Re-evaluate if execution is deferred or a later interceptor awaits.
+This final check does not make a later application await atomic with the
+effect. Re-evaluate if execution is deferred or another control awaits afterwards.
 
 The YAML uses the existing `remote_policy` schema; the filename is not fixed.
 Configure a provider that trusted host code has registered, such as the optional
@@ -138,7 +148,7 @@ resulting credential, so treat it as trusted host configuration.
 The native base SDK still has no dependency on this optional client.
 
 The existing `RemotePolicyClient.open(path)` remains supported: its
-`evaluate(agent_id, point, context)` still returns the full native `Verdict`.
+`evaluate(agent_id, point, context)` returns the full native `HookVerdict`.
 Its `open` also accepts a validated `PollerConfig`, or caller-owned credentials through
 `credentials=...` (mutually exclusive with `registry`). The client closes its
 poller/source before registry-owned credentials. Injected credentials remain
@@ -224,8 +234,10 @@ Injected credentials remain caller-owned, including after cleanup failure.
 
 ### Managed integration compatibility and release gate
 
-Managed activation requires `MANAGED_ACTIVATION_API_VERSION == 1` in both core
-and optional distributions. The optional managed export is lazy: ordinary package,
+Managed activation requires `MANAGED_ACTIVATION_API_VERSION == 2` in both core
+and optional distributions (bumped from 1 for Agent Hooks 0.8 `HookVerdict` and
+trusted `evaluate_for_agent` routing). The optional managed export is lazy:
+ordinary package,
 star, poller, auth, source, client and evaluator imports remain supported with an
 older core exposing the existing low-level APIs. `RemotePolicyFileLoader` is
 included in `__all__` only when the core has this capability. Explicit managed
@@ -239,8 +251,8 @@ Recognized invalid remote roots preserve the native error type with a safe
 `code=config; path=remote_policy` diagnostic, not configuration contents.
 
 The polling package requires the core release it is published with, which is the
-first release that carries capability 1. A core published earlier does not, so
-`0.4.0b1` metadata is not proof an archive has that capability. The release
+first release that carries capability 2. A core published earlier does not, so
+earlier metadata is not proof an archive has that capability. The release
 checklist is in [RELEASING.md](../../../RELEASING.md).
 
 ### Reusable credential interfaces

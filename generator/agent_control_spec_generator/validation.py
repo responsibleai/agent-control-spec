@@ -13,13 +13,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import yaml
-from agent_control_spec import ActivatedPolicy
+from agent_control_spec import AGENT_HOOKS_SPEC, ActivatedPolicy
 from agent_control_spec import validate_artifacts as _engine_validate
-from agent_hooks import AgentContextBuilder
+from agent_control_spec.authoring import (
+    validate_transform_path as _validate_transform_path,
+)
 
 from .vocabulary import manifest_version
 
 _REGEX_PROBE_PACKAGE = "acs_generator_regex_probe"
+_SMOKE_TIMESTAMP = "2026-01-01T00:00:00Z"
 
 
 @dataclass
@@ -80,43 +83,13 @@ def _bundles(rego: str, slug: str) -> dict[str, dict[str, Any]]:
 
 def check_transform_paths(paths: tuple[str, ...]) -> None:
     """Exercise ACS's authoritative path parser even if no smoke rule fires."""
-    if not paths:
-        return
-    manifest = dump_manifest_yaml(
-        {
-            "agent_control_specification_version": manifest_version(),
-            "policies": {
-                "probe": {
-                    "type": "rego",
-                    "bundle": "./policy",
-                    "query": "data.path_probe.verdict",
-                }
-            },
-            "intervention_points": {
-                "input": {
-                    "policy_target": "$.target",
-                    "policy": {"id": "probe"},
-                }
-            },
-        }
-    )
-    module = """package path_probe
-verdict := {"decision": "transform", "transform": {
-    "path": input.policy_target.value.content, "value": "probe"
-}}
-"""
-    policy = ActivatedPolicy.from_memory(
-        manifest, {"probe": {"modules": {"probe.rego": module}}}
-    )
-    builder = AgentContextBuilder(
-        agent_id="generator", framework="path-check", session_id="probe"
-    )
     for path in paths:
-        verdict = policy.evaluate("input", builder.input(content=path))
-        if verdict.decision.value != "transform":
+        try:
+            _validate_transform_path(path)
+        except ValueError as exc:
             raise ValidationError(
-                f"engine rejected transform path {path!r}: {verdict.reason}"
-            )
+                f"engine rejected transform path {path!r}: {exc}"
+            ) from exc
 
 
 def _validate_with_engine(manifest_yaml: str, rego: str, slug: str) -> None:
@@ -152,7 +125,7 @@ def check_regex_patterns(patterns: tuple[str, ...]) -> None:
             },
             "intervention_points": {
                 "input": {
-                    "policy_target": "$.target",
+                    "policy_target": "$.input",
                     "policy_target_kind": "user_input",
                     "policy": {
                         "id": "probe",
@@ -182,9 +155,12 @@ def check_regex_patterns(patterns: tuple[str, ...]) -> None:
     )
     verdict = policy.evaluate(
         "input",
-        AgentContextBuilder(
-            agent_id="acs-generator", framework="acs-generator", session_id="probe"
-        ).input(content=""),
+        {
+            "spec": AGENT_HOOKS_SPEC,
+            "timestamp": _SMOKE_TIMESTAMP,
+            "interception_point": "input",
+            "input": {"role": "user", "content": ""},
+        },
     )
     reason = verdict.reason or ""
     if reason.startswith("runtime_error:"):
@@ -214,15 +190,13 @@ def smoke_evaluate(
             manifest_yaml,
             _bundles(rego, slug),
             annotator_dispatcher=_NullAnnotator(),
+            agent_id="acs-generator",
         )
     except (RuntimeError, ValueError) as exc:
         raise ValidationError(f"generated policy failed to activate: {exc}") from exc
     tool_names = sorted(manifest.get("tools", {}))
-    builder = AgentContextBuilder(
-        agent_id="acs-generator", framework="acs-generator", session_id="smoke"
-    )
     for point in manifest["intervention_points"]:
-        contexts = _contexts_for(point, builder, tool_names)
+        contexts = _contexts_for(point, tool_names)
         if not contexts:
             raise ValidationError(
                 f"no smoke context could be built for guarded point '{point}', so it "
@@ -252,54 +226,82 @@ def smoke_evaluate(
     return warnings
 
 
-def _contexts_for(
-    point: str, builder: AgentContextBuilder, tool_names: list[str]
-) -> list[dict[str, Any]]:
-    """Well-formed agent-hooks contexts for one point.
-
-    Every declared tool gets its own context at a tool point, because tool
-    projection is per call and an entry the catalog declares but cannot
-    project would otherwise go unexercised. With no catalog the point is
-    still exercised once with an arbitrary tool name, because the manifest
-    then omits `tool_name_from` and nothing is projected. Skipping it would
-    leave a guarded point unevaluated while the report claims otherwise.
-    """
+def _contexts_for(point: str, tool_names: list[str]) -> list[dict[str, Any]]:
+    """Well-formed Agent Hooks 0.8 contexts for one point."""
     text = "acs-generator smoke evaluation"
     names = tool_names or ["acs_generator_smoke_tool"]
+    base = {"spec": AGENT_HOOKS_SPEC, "timestamp": _SMOKE_TIMESTAMP}
     if point == "agent_startup":
-        return [builder.agent_startup(tools_registered=list(tool_names))]
+        return [
+            {
+                **base,
+                "interception_point": "agent_startup",
+                "agent_init": {"tools_registered": list(tool_names)},
+            }
+        ]
     if point == "input":
-        return [builder.input(content=text)]
+        return [
+            {
+                **base,
+                "interception_point": "input",
+                "input": {"role": "user", "content": text},
+            }
+        ]
     if point == "pre_model_call":
         return [
-            builder.pre_model_call(
-                model_id="acs-generator-smoke",
-                messages=[{"role": "user", "content": text}],
-            )
+            {
+                **base,
+                "interception_point": "pre_model_call",
+                "model": {"id": "acs-generator-smoke"},
+                "messages": [{"role": "user", "content": text}],
+            }
         ]
     if point == "post_model_call":
         return [
-            builder.post_model_call(
-                model_id="acs-generator-smoke",
-                content=text,
-                tool_calls=[],
-                finish_reason="stop",
-            )
+            {
+                **base,
+                "interception_point": "post_model_call",
+                "model": {"id": "acs-generator-smoke"},
+                "response": {
+                    "content": text,
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                },
+            }
         ]
     if point == "pre_tool_call":
         return [
-            builder.pre_tool_call(call_id=f"smoke-{name}", name=name, args={})
+            {
+                **base,
+                "interception_point": "pre_tool_call",
+                "tool_call": {"id": f"smoke-{name}", "name": name, "args": {}},
+            }
             for name in names
         ]
     if point == "post_tool_call":
         return [
-            builder.post_tool_call(
-                call_id=f"smoke-{name}", name=name, args={}, value=text
-            )
+            {
+                **base,
+                "interception_point": "post_tool_call",
+                "tool_call": {"id": f"smoke-{name}", "name": name, "args": {}},
+                "tool_result": {"value": text, "is_error": False},
+            }
             for name in names
         ]
     if point == "output":
-        return [builder.output(content=text)]
+        return [
+            {
+                **base,
+                "interception_point": "output",
+                "output": {"content": text},
+            }
+        ]
     if point == "agent_shutdown":
-        return [builder.agent_shutdown(reason="completed")]
+        return [
+            {
+                **base,
+                "interception_point": "agent_shutdown",
+                "summary": {"reason": "completed"},
+            }
+        ]
     raise ValidationError(f"unsupported smoke point '{point}'")

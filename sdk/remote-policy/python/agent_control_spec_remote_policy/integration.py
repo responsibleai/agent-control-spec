@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import agent_control_spec
-from agent_hooks import Verdict
+from agent_control_spec import HookVerdict
 
 from .auth import Credential, CredentialProviderRegistry
 from .client import RemotePolicyClient, SnapshotEvaluation
@@ -29,9 +29,9 @@ from .ports import PolicyPollerFactory, PolicySourceFactory
 if TYPE_CHECKING:
     from agent_control_spec.loading import AsyncPolicyEvaluator, PolicyEvaluation
 
-if getattr(agent_control_spec, "MANAGED_ACTIVATION_API_VERSION", None) != 1:
+if getattr(agent_control_spec, "MANAGED_ACTIVATION_API_VERSION", None) != 2:
     raise PolicyUsageError(
-        "Managed activation requires agent-control-spec with managed activation API 1; "
+        "Managed activation requires agent-control-spec with managed activation API 2; "
         "install a compatible core release. Low-level polling remains available."
     )
 
@@ -61,6 +61,14 @@ class _RemoteEvaluator:
     async def evaluate(
         self, point: str, context: Mapping[str, object]
     ) -> PolicyEvaluation:
+        return await self.evaluate_for_agent(None, point, context)
+
+    async def evaluate_for_agent(
+        self,
+        agent_id: str | None,
+        point: str,
+        context: Mapping[str, object],
+    ) -> PolicyEvaluation:
         try:
             captured = decode_json(
                 json.dumps(dict(context), allow_nan=False).encode("utf-8"),
@@ -70,13 +78,21 @@ class _RemoteEvaluator:
             raise PolicyValidationError("json") from None
         if not isinstance(captured, dict):
             raise PolicyValidationError("json")
-        agent = captured.get("agent")
-        identity = agent.get("id") if isinstance(agent, dict) else None
+        # Agent Hooks 0.8 treats request-carried agent identity as untrusted;
+        # routing uses only host-configured agent_id or a sole registration.
+        captured.pop("agent", None)
+        envelope = captured.get("envelope")
+        if isinstance(envelope, dict):
+            envelope.pop("agent", None)
+        if agent_id is not None:
+            identity: str | None = agent_id
+        elif len(self._agents) == 1:
+            identity = next(iter(self._agents))
+        else:
+            identity = None
         if not isinstance(identity, str) or identity not in self._agents:
             _LOG.warning("remote_policy_identity_rejected")
             raise PolicyValidationError("scope")
-        # Identity and evaluation come from the same validated frozen envelope.
-        # The client performs the final snapshot/lease/authorization gate.
         try:
             return await self._client.evaluate_completion(
                 identity,
@@ -85,15 +101,13 @@ class _RemoteEvaluator:
             )
         except PolicyCapacityError:
             return SnapshotEvaluation(
-                Verdict.deny(reason="runtime_error:acs_async_capacity_exceeded"),
+                HookVerdict.deny(reason="runtime_error:acs_async_capacity_exceeded"),
                 self._client,
                 identity,
                 self._client.get_policy(identity),
             )
         except (PolicyUnavailable, PolicyUsageError):
             _LOG.warning("remote_policy_interception_unavailable")
-            # Preserve the typed fail-closed error. The real emitter converts
-            # raised interceptor errors into host_error:interceptor_failed.
             raise
 
 

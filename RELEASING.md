@@ -109,15 +109,16 @@ release checkout.
    `agent-control-spec-remote-policy`, finish these gates in the release PR or
    the project settings:
 
-   - Bump every version surface as in step 1. The polling package requires the
-     core release it ships with: set its `agent-control-spec` requirement in
-     `sdk/remote-policy/python/pyproject.toml` to the version being released
+   - Bump every version surface as in step 1. The polling and generator packages
+     require the core release they ship with: set their `agent-control-spec`
+     requirement in `sdk/remote-policy/python/pyproject.toml` and
+     `generator/pyproject.toml` to the version being released
      (`>=<version>,<next minor>`). `scripts/check-version-consistency.py`
      derives the expected requirement from the core version and fails until they
      match, so the script itself needs no edit. The first core release that
-     carries the managed activation API (`MANAGED_ACTIVATION_API_VERSION == 1`)
-     must be a new version, never one already published. Never republish
-     changed bytes under a published version.
+     carries the Agent Hooks 0.8 managed activation API
+     (`MANAGED_ACTIVATION_API_VERSION == 2`) must be a new version, never one
+     already published. Never republish changed bytes under a published version.
    - Verify real installed archives: the new core with the new polling package,
      and the new core on its own.
    - Remove the unreleased markers: the opening sentence of
@@ -269,9 +270,10 @@ fixtures and compatibility cases still match section 2.1.
 
 ## Generator compatibility
 
-The generator and runtime use lockstep version metadata. The generator's minimum
-SDK version is `0.4.0a4`, the first version containing the public Regorus authoring
-helper. Keep that floor unless a later generator change needs a newer SDK API.
+The generator and runtime use lockstep version metadata and the generator's
+`agent-control-spec` floor tracks the matching core release (`>=<version>,<next minor>`),
+enforced by `scripts/check-version-consistency.py` because the generator imports
+Agent Hooks 0.8 wire helpers and `agent_id` activation from the core SDK.
 Before any separate generator publication, the required SDK must be available
 from the package registry. Setting version metadata does not publish either package.
 
@@ -293,10 +295,11 @@ first-publish bootstraps for crates.io and npm are described in the
 
 ## Python documentation baseline
 
-The Python CI job runs the documentation examples against both the checkout
-build and a published package. The consumer-side pin lives in
-`examples/python_composition/requirements.txt`; it deliberately may lag the
-version in `pyproject.toml`.
+The Python CI job runs the documentation examples against the checkout build
+and the freshly built Agent Hooks 0.8 wheel (and against a published PyPI
+package once the first 0.8 `agent-control-spec` release is live). The
+consumer-side pin lives in `examples/python_composition/requirements.txt`; it
+deliberately may lag the version in `pyproject.toml`.
 
 After the new package is available on PyPI, update that pin in a follow-up PR,
 run `python -m unittest discover -s examples/python_composition -v` in a clean

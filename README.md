@@ -46,7 +46,7 @@ report a vulnerability.
 
 | Path | Contents |
 | --- | --- |
-| `engine/` | Rust evaluation core (`agent-control-spec` crate): manifest, dispatchers, annotators, policy-output normalization, the `AcsInterceptor` |
+| `engine/` | Rust evaluation core (`agent-control-spec` crate): manifest, dispatchers, annotators, policy-output normalization, and the Agent Hooks 0.8 binding (`ActivatedPolicy::register_hooks`) |
 | `sdk/ffi/` | C ABI over the engine (`agent-control-spec-ffi`), which the .NET binding calls |
 | `sdk/python/` | Python binding: `agent_control_spec` package wrapping the engine as an `agent_hooks` interceptor |
 | `sdk/remote-policy/python/` | Optional `agent-control-spec-remote-policy` Python distribution for remote policy downloads and pluggable authentication; not installed with the base SDK |
@@ -69,7 +69,7 @@ Rust: if your host crate and this checkout are in sibling directories, add
 the ACS engine to the host crate with:
 
 ```sh
-cargo add agent-control-spec --path ../agent-control-spec/engine --features default-dispatchers
+cargo add agent-control-spec --path ../agent-control-spec/engine --features default-dispatchers,tokio
 ```
 
 If you use the published ACS `0.4.0-beta.2` instead, follow
@@ -85,9 +85,13 @@ with time enabled. If you disable the default features on ACS, also enable
 agent-hooks-sdk = { version = "=0.8.0-beta.1", features = ["v08"] }
 ```
 
-**Agent Hooks 0.8 is the default wire format for new Rust integrations.**
-The typed emitter writes `spec: "agent-hooks/0.8"`; there is no wire-version
-setting in ACS. Register the policy with the 0.8 emitter:
+**All ACS SDKs (Rust, .NET, Python, optional remote-policy, and Node) are
+Agent Hooks 0.8 only.** Every SDK speaks `spec: "agent-hooks/0.8"` with
+whole-member transform projection, strict 0.8 JSON number validation, and
+host-configured trusted agent identity. ACS has no wire-version selector
+and no 0.1 fallback. To stay on Agent Hooks 0.1, pin the previous ACS
+release (`0.4.0-beta.2` and its matching 0.1 Agent Hooks package). In Rust,
+register the policy with the 0.8 emitter:
 
 ```rust
 use agent_control_spec::ActivatedPolicy;
@@ -113,18 +117,23 @@ async fn guard_call(
 ```
 
 Use the returned tool call, not the original: it has any arguments the emitter
-replaced. Bind `pre_tool_call` in the manifest (for example, target
-`$snap.tool_call.args`). Unconfigured points deny; use `policy.governs(point)`
-if the host intentionally emits only for configured points. Before migrating
+replaced. The policy's audit label is `acs` by default. When composing
+policies, use `register_named_hooks(builder, agent_id, name)` to give each
+binding a distinct, payload-free label in `verdicts[].name`. The label is
+separate from the agent identity. Bind `pre_tool_call` in the manifest (for
+example, target `$snap.tool_call.args`). Unconfigured points deny; use
+`policy.governs(point)` with `agent_control_spec::InterceptionPoint` if the host
+intentionally emits only for configured points. Before migrating
 a legacy manifest, check its selectors against the 0.8 request shape. For
 example, 0.8 uses `$snap.messages` at `pre_model_call` and `$snap.response` at
 `post_model_call`. Neither `session` nor `sequence` is a standard 0.8 request
 field. Pass a host-configured agent ID for Cedar or policies that read
 `$snap.agent`; ACS ignores identity supplied in the request.
-If a request contains a number ACS cannot represent without rounding,
-ACS denies it with `runtime_error:request_invalid` before dispatching.
-Unchanged numbers in an accepted whole-member transform retain their JSON
-spelling.
+The emitter rejects unsupported numbers with `host_error:context_invalid`.
+If a number reaches ACS but cannot be represented without rounding, ACS
+denies it with `runtime_error:request_invalid`. Neither case reaches policy
+dispatch. Unchanged numbers in an accepted whole-member transform retain
+their JSON spelling.
 
 On a Tokio host, enable ACS's `tokio` feature so the emitter can time out
 while evaluation runs on a blocking worker. Each binding admits up to eight
@@ -148,8 +157,7 @@ writable member. Enforce and audit the emitter's effective verdict and request.
 
 The Rust `activate_from_path` convenience method uses Rego and the bundled
 annotators. Use `ActivatedPolicy::activate_with` for another policy dispatcher,
-such as the built-in Cedar evaluator. The .NET package has no hook wire-version
-selector or fallback.
+such as the built-in Cedar evaluator.
 
 Python: [SDK quickstart](sdk/python/README.md) and
 [composing ACS controls through Agent Hooks](docs/ACS-AND-AGENT-HOOKS.md).

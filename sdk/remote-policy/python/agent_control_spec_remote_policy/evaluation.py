@@ -14,7 +14,7 @@ import tempfile
 import threading
 from collections.abc import Mapping
 
-from agent_hooks import Verdict
+from agent_control_spec import HookVerdict
 
 from .poller import (
     MAX_EVALUATION_BYTES,
@@ -185,10 +185,10 @@ async def evaluate_policy_snapshot(
     context: Mapping[str, JsonValue],
     *,
     timeout_seconds: float = 10,
-) -> Verdict:
+) -> HookVerdict:
     """Evaluate without ambient credentials; callers must still assert freshness.
 
-    Return the native ACS verdict, including deny/transform/error reasons. One
+    Return the native ACS 0.8 verdict, including deny/transform/error reasons. One
     worker is admitted process-wide; saturation fails closed without queueing.
     Timeout/cancellation kills and drains the worker before its slot is released.
     Use RemotePolicyClient.evaluate to include the final current-policy check.
@@ -217,7 +217,7 @@ async def _evaluate_admitted(
     *,
     timeout_seconds: float,
     slot: _WorkerSlot,
-) -> Verdict:
+) -> HookVerdict:
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     try:
         request = json.dumps(
@@ -226,6 +226,7 @@ async def _evaluate_admitted(
                 "bundles": snapshot.bundles(),
                 "point": point,
                 "context": dict(context),
+                "agent_id": snapshot.selection.agent_id,
             },
             allow_nan=False,
         ).encode("utf-8")
@@ -295,12 +296,13 @@ async def _evaluate_admitted(
                     },
                 )
                 raise PolicyUnavailable("Policy worker could not evaluate")
-            result = decode_json(stdout.result(), max_bytes=MAX_EVALUATION_BYTES)
+            raw_stdout = stdout.result()
+            result = decode_json(raw_stdout, max_bytes=MAX_EVALUATION_BYTES)
             if not isinstance(result, dict):
                 raise PolicyUnavailable("Policy worker returned an invalid verdict")
             try:
-                return Verdict.from_wire(result)
-            except (ValueError, TypeError, KeyError):
+                return HookVerdict.from_json(raw_stdout.decode("utf-8").strip())
+            except (ValueError, TypeError, KeyError, UnicodeError):
                 raise PolicyUnavailable(
                     "Policy worker returned an invalid verdict"
                 ) from None

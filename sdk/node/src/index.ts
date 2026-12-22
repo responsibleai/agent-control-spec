@@ -3,26 +3,13 @@
 /**
  * Agent Control Specification — Node wrapper.
  *
- * ACS is a stateless policy decision runtime that plugs into
- * agent-hooks as an interceptor: a host registers {@link AcsInterceptor}
- * with its agent-hooks emitter; on every emission the engine runs the
- * manifest-bound evaluation pipeline (annotators → policy dispatcher →
- * normalization) and returns the resulting verdict. Every failure path
- * is fail-closed: a `deny` whose reason carries the engine's
+ * ACS is a stateless policy decision runtime that evaluates Agent Hooks
+ * 0.8 (`spec: "agent-hooks/0.8"`) interception requests through the
+ * manifest-bound pipeline (annotators → policy dispatcher → 0.8 verdict
+ * projection) and returns schema-validated verdicts. Every evaluation
+ * failure is fail-closed: a `deny` whose reason carries the engine's
  * `runtime_error:*` namespace.
- *
- * The interception contract — points, context, verdicts, host
- * obligations — is defined by AGENT-HOOKS-0.1 and consumed from
- * `@responsibleai/agent-hooks`; its types are re-exported here so a
- * host needs a single import.
  */
-import type {
-  AgentContext,
-  InterceptionPoint,
-  Interceptor,
-  Verdict,
-} from "@responsibleai/agent-hooks";
-
 
 // The JSON-string shape host callbacks take on the native boundary. A
 // Promise is accepted so an async dispatcher can serve `intercept`,
@@ -46,6 +33,7 @@ const native = require("../binding.js") as {
     telemetrySink?: ((eventJson: string) => void) | null,
     perfTelemetry?: string | null,
     limitsJson?: string | null,
+    agentId?: string | null,
   ): unknown;
   intercept(handle: unknown, contextJson: string): string;
   interceptAsync(handle: unknown, contextJson: string): Promise<string>;
@@ -56,12 +44,14 @@ const native = require("../binding.js") as {
     manifestPath: string,
     annotatorDispatcher?: WireAnnotatorDispatcher | null,
     policyDispatcher?: WirePolicyDispatcher | null,
+    agentId?: string | null,
   ): unknown;
   policyActivateFromMemoryWithHooks(
     manifestYaml: string,
     bundlesJson: string,
     annotatorDispatcher?: WireAnnotatorDispatcher | null,
     policyDispatcher?: WirePolicyDispatcher | null,
+    agentId?: string | null,
   ): unknown;
   policyEvaluate(handle: unknown, point: string, contextJson: string): string;
   policyInterventionPoints(handle: unknown): string[];
@@ -89,7 +79,7 @@ const native = require("../binding.js") as {
     sourceType: string,
     start: number,
     end: number,
-    verdictJson: string,
+    verdictJson?: string | null,
   ): void;
   streamSessionAdvance(handle: unknown, track: string): number | null;
   streamSessionSafeOffset(handle: unknown, track: string): number | null;
@@ -100,15 +90,313 @@ const native = require("../binding.js") as {
   streamSessionFinish(handle: unknown): string;
 };
 
-export type {
-  AgentContext,
-  Decision,
-  InterceptionPoint,
-  Interceptor,
-  Transform,
-  Verdict,
-  Warning,
-} from "@responsibleai/agent-hooks";
+/** Wire identifier for Agent Hooks 0.8. */
+export const AGENT_HOOKS_SPEC = "agent-hooks/0.8" as const;
+
+/** Closed Agent Hooks 0.8 interception points. */
+export type InterceptionPoint =
+  | "agent_startup"
+  | "input"
+  | "pre_model_call"
+  | "post_model_call"
+  | "pre_tool_call"
+  | "post_tool_call"
+  | "output"
+  | "agent_shutdown";
+
+/** Agent Hooks 0.8 verdict decisions. */
+export type Decision = "allow" | "deny" | "transform";
+
+/** One non-blocking warning attached to an Agent Hooks 0.8 verdict. */
+export interface Warning {
+  readonly reason?: string;
+  readonly message?: string;
+}
+
+/** Optional approval offer carried only on a `deny` verdict. */
+export type ApprovalOffer = Readonly<Record<string, unknown>>;
+
+/** Whole-member replacement payload for a writable Agent Hooks 0.8 point. */
+export type HookTransform =
+  | { readonly input: unknown }
+  | { readonly messages: readonly unknown[] }
+  | { readonly response: Readonly<Record<string, unknown>> }
+  | { readonly args: unknown }
+  | { readonly value: unknown }
+  | { readonly output: unknown }
+  | Readonly<Record<string, unknown>>;
+
+/** Agent Hooks 0.8 final verdict object (inner `verdict` member). */
+export interface HookVerdict {
+  readonly decision: Decision;
+  readonly reason?: string;
+  readonly message?: string;
+  readonly transform?: HookTransform;
+  readonly warnings?: readonly Warning[];
+  readonly evidence?: Readonly<Record<string, unknown>>;
+  readonly approval?: ApprovalOffer;
+  readonly result_labels?: readonly string[];
+}
+
+/** Agent Hooks 0.8 hook response envelope (`{ verdict: ... }`). */
+export interface HookResponse {
+  readonly verdict: HookVerdict;
+  readonly extensions?: Readonly<Record<string, unknown>>;
+}
+
+/** Agent Hooks 0.8 `Model` descriptor carried on model-call requests. */
+export interface ModelInfo {
+  readonly id: string;
+  readonly vendor?: string;
+  readonly params?: Readonly<Record<string, unknown>>;
+}
+
+/** Agent Hooks 0.8 `ToolResult` descriptor carried on `post_tool_call`. */
+export interface ToolResult {
+  readonly value: unknown;
+  readonly is_error: boolean;
+  readonly duration_ms?: number;
+}
+
+/** Common fields shared by Agent Hooks 0.8 requests. */
+export interface HookRequestBase {
+  readonly spec?: typeof AGENT_HOOKS_SPEC;
+  readonly timestamp?: string;
+  readonly interception_point: InterceptionPoint;
+  readonly trace?: Readonly<Record<string, unknown>>;
+  readonly extensions?: Readonly<Record<string, unknown>>;
+  readonly [key: string]: unknown;
+}
+
+export interface AgentStartupRequest extends HookRequestBase {
+  readonly interception_point: "agent_startup";
+  readonly agent_init: Readonly<Record<string, unknown>>;
+}
+
+export interface InputRequest extends HookRequestBase {
+  readonly interception_point: "input";
+  readonly input: unknown;
+}
+
+export interface PreModelCallRequest extends HookRequestBase {
+  readonly interception_point: "pre_model_call";
+  readonly model: ModelInfo;
+  readonly messages: readonly unknown[];
+  readonly tools?: readonly unknown[];
+  readonly request_id?: string;
+}
+
+export interface PostModelCallRequest extends HookRequestBase {
+  readonly interception_point: "post_model_call";
+  readonly model: ModelInfo;
+  readonly response: Readonly<Record<string, unknown>>;
+  readonly request_id?: string;
+  readonly usage?: Readonly<Record<string, unknown>>;
+}
+
+export interface PreToolCallRequest extends HookRequestBase {
+  readonly interception_point: "pre_tool_call";
+  readonly tool_call: Readonly<Record<string, unknown>>;
+}
+
+export interface PostToolCallRequest extends HookRequestBase {
+  readonly interception_point: "post_tool_call";
+  readonly tool_call: Readonly<Record<string, unknown>>;
+  readonly tool_result: ToolResult;
+}
+
+export interface OutputRequest extends HookRequestBase {
+  readonly interception_point: "output";
+  readonly output: unknown;
+}
+
+export interface AgentShutdownRequest extends HookRequestBase {
+  readonly interception_point: "agent_shutdown";
+  readonly summary: Readonly<Record<string, unknown>>;
+}
+
+/** Bare ACS snapshot without an Agent Hooks `spec` envelope. */
+export type BareSnapshotRequest = Readonly<Record<string, unknown>> & {
+  readonly spec?: undefined;
+};
+
+/** Any Agent Hooks 0.8 request object (or bare snapshot) accepted by ACS. */
+export type HookRequest =
+  | AgentStartupRequest
+  | InputRequest
+  | PreModelCallRequest
+  | PostModelCallRequest
+  | PreToolCallRequest
+  | PostToolCallRequest
+  | OutputRequest
+  | AgentShutdownRequest
+  | BareSnapshotRequest;
+
+/** Interceptor contract implemented by {@link AcsInterceptor}. */
+export interface Interceptor {
+  readonly name: string;
+  intercept(context: HookRequest): Promise<HookVerdict>;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function validateAgentId(agentId: string | undefined): string | null {
+  if (agentId === undefined) {
+    return null;
+  }
+  if (typeof agentId !== "string" || agentId.trim().length === 0) {
+    throw new RangeError("agentId must not be empty or whitespace when provided");
+  }
+  return agentId;
+}
+
+function serializeJsonStrict(value: unknown, what: string): string {
+  // Reject NaN/Infinity rather than letting JSON.stringify silently turn them
+  // into null, matching Python's allow_nan=False and strict 0.8 JSON rules.
+  const serialized = JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === "number" && !Number.isFinite(item)) {
+      throw new TypeError(`${what} contains a non-finite number (NaN or Infinity)`);
+    }
+    return item;
+  });
+  if (typeof serialized !== "string") {
+    throw new TypeError(`${what} must be JSON-serializable`);
+  }
+  return serialized;
+}
+
+function serializeOptionalLimits(limits: Readonly<Limits> | undefined): string | undefined {
+  return limits === undefined ? undefined : serializeJsonStrict(limits, "limits");
+}
+
+const EXTENSION_KEY_RE = /^[a-z][a-z0-9_]*$/;
+const MAX_EXTENSIONS_BYTES = 65_536;
+const LONE_SURROGATE_RE =
+  /(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:[^\uDC00-\uDFFF]|$)/;
+
+function assertIJsonValue(value: unknown, label: string): void {
+  if (value === null || typeof value === "boolean") {
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`${label} contains a non-finite number`);
+    }
+    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+      throw new Error(`${label} contains an integer outside I-JSON safe range`);
+    }
+    return;
+  }
+  if (typeof value === "string") {
+    if (LONE_SURROGATE_RE.test(value)) {
+      throw new Error(`${label} contains a lone UTF-16 surrogate`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertIJsonValue(item, label);
+    }
+    return;
+  }
+  if (isPlainRecord(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      if (LONE_SURROGATE_RE.test(k)) {
+        throw new Error(`${label} contains a lone UTF-16 surrogate key`);
+      }
+      assertIJsonValue(v, label);
+    }
+    return;
+  }
+  throw new Error(`${label} contains a non-JSON value`);
+}
+
+function validateResponseExtensions(envelope: Record<string, unknown>): void {
+  if (envelope.extensions === undefined) {
+    return;
+  }
+  if (!isPlainRecord(envelope.extensions)) {
+    throw new Error("native 0.8 response extensions must be an object");
+  }
+  for (const key of Object.keys(envelope.extensions)) {
+    if (!EXTENSION_KEY_RE.test(key)) {
+      throw new Error(`native 0.8 response extension key is invalid: ${key}`);
+    }
+  }
+  assertIJsonValue(envelope.extensions, "extensions");
+  const serialized = serializeJsonStrict(envelope.extensions, "extensions");
+  if (Buffer.byteLength(serialized, "utf8") > MAX_EXTENSIONS_BYTES) {
+    throw new Error(
+      `native 0.8 response extensions exceed ${MAX_EXTENSIONS_BYTES} bytes`,
+    );
+  }
+}
+
+function parseHookResponse(wire: string): HookVerdict {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(wire) as unknown;
+  } catch (error) {
+    throw new Error(`native 0.8 response did not parse: ${String(error)}`);
+  }
+  if (!isPlainRecord(parsed) || !isPlainRecord(parsed.verdict)) {
+    throw new Error("native 0.8 response must contain a verdict object");
+  }
+  validateResponseExtensions(parsed);
+  const raw = parsed.verdict;
+  const decision = raw.decision;
+  if (decision !== "allow" && decision !== "deny" && decision !== "transform") {
+    throw new Error(`native 0.8 response carried invalid decision: ${String(decision)}`);
+  }
+  if (decision === "deny" && (typeof raw.reason !== "string" || raw.reason.length === 0)) {
+    throw new Error("native 0.8 deny verdict requires a non-empty reason");
+  }
+  if (decision === "transform" && (!isPlainRecord(raw.transform) || Object.keys(raw.transform).length === 0)) {
+    throw new Error("native 0.8 transform verdict requires a non-empty transform object");
+  }
+  if (decision !== "transform" && raw.transform !== undefined) {
+    throw new Error("native 0.8 non-transform verdict must not carry transform");
+  }
+  if (raw.approval !== undefined && (decision !== "deny" || !isPlainRecord(raw.approval))) {
+    throw new Error("native 0.8 approval is only valid as an object on deny");
+  }
+  if (raw.reason !== undefined && typeof raw.reason !== "string") {
+    throw new Error("native 0.8 verdict.reason must be a string");
+  }
+  if (raw.message !== undefined && typeof raw.message !== "string") {
+    throw new Error("native 0.8 verdict.message must be a string");
+  }
+  if (raw.evidence !== undefined && !isPlainRecord(raw.evidence)) {
+    throw new Error("native 0.8 verdict.evidence must be an object");
+  }
+  if (raw.result_labels !== undefined) {
+    if (!Array.isArray(raw.result_labels)) {
+      throw new Error("native 0.8 verdict.result_labels must be an array");
+    }
+    for (const label of raw.result_labels) {
+      if (typeof label !== "string") {
+        throw new Error("native 0.8 verdict.result_labels entries must be strings");
+      }
+    }
+  }
+  if (raw.warnings !== undefined) {
+    if (!Array.isArray(raw.warnings)) {
+      throw new Error("native 0.8 verdict.warnings must be an array");
+    }
+    for (const item of raw.warnings) {
+      if (
+        !isPlainRecord(item) ||
+        (item.reason !== undefined && typeof item.reason !== "string") ||
+        (item.message !== undefined && typeof item.message !== "string")
+      ) {
+        throw new Error("native 0.8 verdict.warnings contains an invalid warning");
+      }
+    }
+  }
+  return raw as unknown as HookVerdict;
+}
 
 // ---------------------------------------------------------------------
 // Host extension surface: annotator dispatcher, policy dispatcher,
@@ -334,8 +622,10 @@ function isThenable(value: unknown): value is PromiseLike<JsonValue> {
 // dispatcher failing and denies closed.
 function serializeResult(result: JsonValue | Promise<JsonValue>): string | Promise<string> {
   return isThenable(result)
-    ? Promise.resolve(result).then((value) => JSON.stringify(value ?? null))
-    : JSON.stringify(result ?? null);
+    ? Promise.resolve(result).then((value) =>
+        serializeJsonStrict(value ?? null, "dispatcher result"),
+      )
+    : serializeJsonStrict(result ?? null, "dispatcher result");
 }
 
 function wrapAnnotatorDispatcher(dispatcher: AnnotatorDispatcher): WireAnnotatorDispatcher {
@@ -392,6 +682,12 @@ export interface AcsInterceptorOptions extends HostHooks {
    * rather than queued. Default 8, as in the Python async adapter.
    */
   maxConcurrency?: number;
+  /**
+   * Optional trusted host agent identifier injected as `agent.id` for
+   * Cedar principal resolution. Untrusted request-supplied `agent` and
+   * `envelope.agent` fields are always stripped (Agent Hooks 0.8 §4.1/§4.5).
+   */
+  agentId?: string;
 }
 
 const DEFAULT_MAX_CONCURRENCY = 8;
@@ -400,7 +696,7 @@ const DEFAULT_MAX_CONCURRENCY = 8;
 // `sdk-adapter`) for exactly this cause, and the Python async adapter
 // returns it when its worker pool is saturated. No other reason is
 // minted here: a timeout is the emitter's to record.
-function capacityExceeded(limit: number): Verdict {
+function capacityExceeded(limit: number): HookVerdict {
   return {
     decision: "deny",
     reason: "runtime_error:acs_async_capacity_exceeded",
@@ -408,7 +704,7 @@ function capacityExceeded(limit: number): Verdict {
   };
 }
 
-/** Wraps the ACS engine as an agent-hooks {@link Interceptor}. */
+/** Wraps the ACS engine as an Agent Hooks 0.8 {@link Interceptor}. */
 export class AcsInterceptor implements Interceptor {
   readonly name: string;
   private readonly handle: unknown;
@@ -431,14 +727,8 @@ export class AcsInterceptor implements Interceptor {
    * construction.
    *
    * Supply `annotatorDispatcher`, `policyDispatcher`, `telemetrySink`,
-   * `perfTelemetry`, or `limits` to override the engine's extension
-   * points and resource caps. A callback that throws or rejects surfaces
-   * as a fail-closed `runtime_error:*` deny rather than reading as "no
-   * annotation". A `limits` mapping overrides only the fields it names;
-   * the rest keep the engine's defaults, see {@link DEFAULT_LIMITS}. The
-   * caps bound manifest loading (the `extends` chain), evaluation and
-   * the bundled dispatchers alike. `maxConcurrency` caps the
-   * evaluations {@link intercept} runs at once.
+   * `perfTelemetry`, `limits`, or `agentId` to override the engine's
+   * extension points, resource caps, or trusted agent identity.
    */
   static fromPath(manifestPath: string, options: AcsInterceptorOptions = {}): AcsInterceptor {
     const name = options.name ?? "acs";
@@ -446,73 +736,57 @@ export class AcsInterceptor implements Interceptor {
     if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1) {
       throw new RangeError(`maxConcurrency must be a positive integer, got ${maxConcurrency}`);
     }
-    const handle = hasHostHooks(options)
-      ? native.interceptorNewWithHooks(
-          manifestPath,
-          options.annotatorDispatcher
-            ? wrapAnnotatorDispatcher(options.annotatorDispatcher)
-            : null,
-          options.policyDispatcher
-            ? wrapPolicyDispatcher(options.policyDispatcher)
-            : null,
-          options.telemetrySink ? wrapTelemetrySink(options.telemetrySink) : null,
-          options.perfTelemetry ?? null,
-          options.limits ? JSON.stringify(options.limits) : null,
-        )
-      : native.interceptorNew(manifestPath);
+    const agentId = validateAgentId(options.agentId);
+    const handle =
+      hasHostHooks(options) || agentId !== null
+        ? native.interceptorNewWithHooks(
+            manifestPath,
+            options.annotatorDispatcher
+              ? wrapAnnotatorDispatcher(options.annotatorDispatcher)
+              : null,
+            options.policyDispatcher
+              ? wrapPolicyDispatcher(options.policyDispatcher)
+              : null,
+            options.telemetrySink ? wrapTelemetrySink(options.telemetrySink) : null,
+            options.perfTelemetry ?? null,
+            options.limits ? serializeJsonStrict(options.limits, "limits") : null,
+            agentId,
+          )
+        : native.interceptorNew(manifestPath);
     return new AcsInterceptor(handle, name, maxConcurrency);
   }
 
   /**
-   * Evaluate one agent context on a thread of its own.
-   *
-   * The engine runs off the JS thread and the verdict arrives as a
-   * Promise, so an agent-hooks emitter can time the call out with
-   * `host_error:interceptor_timeout` while the event loop keeps
-   * running. The timeout can preempt the engine's own work and a
-   * dispatcher that returns a pending Promise; a dispatcher that blocks
-   * the JS thread synchronously still delays the deny until it returns,
-   * so a synchronous dispatcher must be fast or return a Promise.
-   * Evaluation failures resolve to a fail-closed `deny` verdict
-   * (`runtime_error:*` reason). The Promise rejects only on a boundary
-   * problem (non-object context), an engine panic, or when no thread
-   * could be started.
-   *
-   * A timed-out or abandoned call keeps its thread until the engine
-   * returns: the timeout stops the wait, not the evaluation. Once
-   * {@link AcsInterceptorOptions.maxConcurrency} evaluations are in
-   * flight, further calls resolve at once to a deny with
-   * `runtime_error:acs_async_capacity_exceeded`.
+   * Evaluate one Agent Hooks 0.8 request on a thread of its own.
    */
-  intercept(context: AgentContext): Promise<Verdict> {
+  intercept(context: HookRequest): Promise<HookVerdict> {
     if (this.inFlight >= this.maxConcurrency) {
       return Promise.resolve(capacityExceeded(this.maxConcurrency));
     }
     let evaluation: Promise<string>;
     try {
-      evaluation = native.interceptAsync(this.handle, JSON.stringify(context));
+      evaluation = native.interceptAsync(
+        this.handle,
+        serializeJsonStrict(context, "context"),
+      );
     } catch (error) {
       return Promise.reject(error);
     }
     this.inFlight += 1;
     return evaluation
-      .then((wire) => JSON.parse(wire) as Verdict)
+      .then((wire) => parseHookResponse(wire))
       .finally(() => {
         this.inFlight -= 1;
       });
   }
 
   /**
-   * Evaluate one agent context inline on the JS thread.
-   *
-   * Blocks the event loop until the engine returns, so no timer and no
-   * emitter timeout can preempt it, and a dispatcher that returns a
-   * Promise fails closed. Evaluation failures return a fail-closed
-   * `deny` verdict (`runtime_error:*` reason); this method throws only
-   * on boundary problems (non-object context).
+   * Evaluate one Agent Hooks 0.8 request inline on the JS thread.
    */
-  interceptSync(context: AgentContext): Verdict {
-    return JSON.parse(native.intercept(this.handle, JSON.stringify(context))) as Verdict;
+  interceptSync(context: HookRequest): HookVerdict {
+    return parseHookResponse(
+      native.intercept(this.handle, serializeJsonStrict(context, "context")),
+    );
   }
 }
 
@@ -560,11 +834,18 @@ export interface ActivatedPolicyOptions {
     policyInput: JsonValue,
   ) => JsonValue;
   policyDispatcher?: (invocation: PolicyInvocation) => JsonValue;
+  /**
+   * Optional trusted host agent identifier injected as `agent.id` for
+   * Cedar principal resolution.
+   */
+  agentId?: string;
 }
 
 function hasActivationHooks(options: ActivatedPolicyOptions): boolean {
   return (
-    options.annotatorDispatcher !== undefined || options.policyDispatcher !== undefined
+    options.annotatorDispatcher !== undefined ||
+    options.policyDispatcher !== undefined ||
+    options.agentId !== undefined
   );
 }
 
@@ -619,6 +900,7 @@ export class ActivatedPolicy {
     manifestPath: string,
     options: ActivatedPolicyOptions = {},
   ): ActivatedPolicy {
+    const agentId = validateAgentId(options.agentId);
     const handle = hasActivationHooks(options)
       ? native.policyActivateWithHooks(
           manifestPath,
@@ -628,6 +910,7 @@ export class ActivatedPolicy {
           options.policyDispatcher
             ? wrapPolicyDispatcher(options.policyDispatcher)
             : null,
+          agentId,
         )
       : native.policyActivate(manifestPath);
     return new ActivatedPolicy(handle);
@@ -660,34 +943,37 @@ export class ActivatedPolicy {
     bundles: Readonly<Record<string, RegoBundle>>,
     options: ActivatedPolicyOptions = {},
   ): ActivatedPolicy {
+    const agentId = validateAgentId(options.agentId);
+    const bundlesJson = serializeJsonStrict(bundles, "bundles");
     const handle = hasActivationHooks(options)
       ? native.policyActivateFromMemoryWithHooks(
           manifestYaml,
-          JSON.stringify(bundles),
+          bundlesJson,
           options.annotatorDispatcher
             ? wrapAnnotatorDispatcher(options.annotatorDispatcher)
             : null,
           options.policyDispatcher
             ? wrapPolicyDispatcher(options.policyDispatcher)
             : null,
+          agentId,
         )
-      : native.policyActivateFromMemory(manifestYaml, JSON.stringify(bundles));
+      : native.policyActivateFromMemory(manifestYaml, bundlesJson);
     return new ActivatedPolicy(handle);
   }
 
   /**
-   * Evaluate one intervention point. This is the hot path.
+   * Evaluate one Agent Hooks 0.8 intervention point. This is the hot path.
    *
    * Runs inline on the JS thread, like {@link AcsInterceptor.interceptSync}.
    * Evaluation failures return a fail-closed `deny` verdict
    * (`runtime_error:*` reason), including a point this policy version
    * does not bind. Throws only on boundary problems (unknown point
-   * name, non-object context).
+   * name, non-object context, non-finite numbers).
    */
-  evaluate(point: InterceptionPoint, context: AgentContext): Verdict {
-    return JSON.parse(
-      native.policyEvaluate(this.handle, point, JSON.stringify(context)),
-    ) as Verdict;
+  evaluate(point: InterceptionPoint, context: HookRequest): HookVerdict {
+    return parseHookResponse(
+      native.policyEvaluate(this.handle, point, serializeJsonStrict(context, "context")),
+    );
   }
 
   /**
@@ -742,7 +1028,7 @@ export function validateManifest(source: string, limits?: Readonly<Limits>): voi
   // The native call returns the engine's message for a rejected
   // manifest and throws only when the call itself fails, so a boundary
   // failure propagates as itself rather than being relabelled.
-  const rejection = native.validateManifest(source, JSON.stringify(limits));
+  const rejection = native.validateManifest(source, serializeOptionalLimits(limits));
   if (rejection !== null && rejection !== undefined) {
     throw new ManifestInvalidError(rejection);
   }
@@ -758,7 +1044,7 @@ export function validateManifestFile(path: string, limits?: Readonly<Limits>): v
   if (typeof path !== "string") {
     throw new TypeError(`validateManifestFile expects a string, received ${typeof path}`);
   }
-  const rejection = native.validateManifestFile(path, JSON.stringify(limits));
+  const rejection = native.validateManifestFile(path, serializeOptionalLimits(limits));
   if (rejection !== null && rejection !== undefined) {
     throw new ManifestInvalidError(rejection);
   }
@@ -815,7 +1101,9 @@ export function parseManifest(source: string, limits?: Readonly<Limits>): Record
   if (UNPAIRED_SURROGATE.test(source)) {
     throw new TypeError("parseManifest received a string with an unpaired surrogate");
   }
-  return JSON.parse(native.parseManifest(source, JSON.stringify(limits))) as Record<string, unknown>;
+  return JSON.parse(
+    native.parseManifest(source, serializeOptionalLimits(limits)),
+  ) as Record<string, unknown>;
 }
 
 /**
@@ -843,10 +1131,9 @@ export function mergeManifests(sources: readonly string[], limits?: Readonly<Lim
       );
     }
   }
-  return JSON.parse(native.mergeManifests(JSON.stringify(sources), JSON.stringify(limits))) as Record<
-    string,
-    unknown
-  >;
+  return JSON.parse(
+    native.mergeManifests(JSON.stringify(sources), serializeOptionalLimits(limits)),
+  ) as Record<string, unknown>;
 }
 
 /**
@@ -873,7 +1160,9 @@ export function validateManifestDetailed(source: string, limits?: Readonly<Limit
     );
   }
   return Object.freeze(
-    JSON.parse(native.validateManifestDetailed(source, JSON.stringify(limits))) as ManifestDiagnostic[],
+    JSON.parse(
+      native.validateManifestDetailed(source, serializeOptionalLimits(limits)),
+    ) as ManifestDiagnostic[],
   );
 }
 
@@ -923,7 +1212,8 @@ export function validateArtifacts(
       `validateArtifacts expects bundles to be an object, received ${typeof bundles}`,
     );
   }
-  const payload = bundles === undefined ? "" : JSON.stringify(bundles);
+  const payload =
+    bundles === undefined ? "" : serializeJsonStrict(bundles, "bundles");
   return Object.freeze(
     JSON.parse(
       native.validateArtifactsDetailed(manifestSource, payload),
@@ -1189,31 +1479,48 @@ export class StreamSession {
   }
 
   /**
-   * Record an ACS verdict against the span `[start, end)` of
-   * `sourceType`, mapping its decision onto an outcome. A host feeds
-   * the verdict returned by {@link ActivatedPolicy.evaluate} straight
-   * back without translating it.
-   *
-   * A verdict whose shape AGENT-HOOKS-0.1 section 5 does not admit (a
-   * `transform` carrying no transform body, a reserved reason from a
-   * policy, ...) fails the stream closed rather than clearing the span.
+   * Validate and record an Agent Hooks 0.8 verdict against the span
+   * `[start, end)` of `sourceType`. Accepts either a {@link HookVerdict}
+   * or a {@link HookResponse} envelope (optional valid `extensions` and
+   * unknown top-level response fields are tolerated per §4.5). Hosts are
+   * responsible for correlating the originating evaluation point, task,
+   * and span offsets to this call. Any malformed, wrong-point, or
+   * unserializable verdict settles the session closed with
+   * `host_error:verdict_invalid` and throws.
    */
   recordVerdict(
     task: string,
     sourceType: StreamSourceType,
     start: number,
     end: number,
-    verdict: Verdict,
+    verdict: HookVerdict | HookResponse,
   ): void {
     runeOffset(start, 'start');
     runeOffset(end, 'end');
+    let wireJson: string | null = null;
+    if (isPlainRecord(verdict)) {
+      try {
+        let candidate: unknown = verdict;
+        if ("verdict" in verdict) {
+          validateResponseExtensions(verdict);
+          if (!isPlainRecord(verdict.verdict)) {
+            throw new Error("response verdict must be an object");
+          }
+          candidate = verdict.verdict;
+        }
+        wireJson = serializeJsonStrict(candidate, "verdict");
+      } catch {
+        // Pass null so native record_verdict_v08 settles the session closed.
+        wireJson = null;
+      }
+    }
     native.streamSessionRecordVerdict(
       this.handle,
       task,
       sourceType,
       start,
       end,
-      JSON.stringify(verdict),
+      wireJson,
     );
   }
 

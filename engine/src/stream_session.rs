@@ -96,7 +96,7 @@
 //! is the unit the external streaming contract uses. Byte offsets and UTF-16
 //! code unit offsets are not interchangeable with them.
 
-use agent_hooks::{Decision, InterceptionPoint, SpecVersion, Verdict};
+use agent_hooks::InterceptionPoint;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -683,102 +683,6 @@ impl StreamWatermark {
     }
 }
 
-/// Reason prefixes a policy may not author, mirroring the set the policy output
-/// normalizer screens.
-const RESERVED_REASON_PREFIXES: [&str; 2] = ["runtime_error:", "host_error:"];
-
-/// Whether a verdict has a shape the AGENT-HOOKS-0.1 section 5 contract does
-/// not admit.
-///
-/// A host may hand over a verdict it decoded from the wire or one it built as a
-/// typed value, and the two paths do not enforce the same rules on their own.
-/// The wire decoder checks the whole of AGENT-HOOKS-0.1 section 5, while
-/// `Verdict::validate`
-/// covers only what survives into the typed form. This function closes that
-/// gap, so the accounting applies one rule set whichever path the host used.
-/// The correspondence, wire check to enforcement here:
-///
-/// * the verdict is an object: the type.
-/// * decision is a known value: the type.
-/// * `reason` does not start with `host_error:`: `validate`, with the denial
-///   carve out below. Note that this is narrower than the reserved set. A
-///   `runtime_error:` reason is reserved too and is deliberately not checked,
-///   because the profile grants it no trust to abuse and a forged one is no
-///   stronger than a forged bare `allow`.
-/// * `warnings[].reason` uses neither reserved prefix: `validate` rejects
-///   `host_error:`, and this profile also rejects `runtime_error:`.
-/// * `message` and `warnings[].message` are strings or absent: the type.
-/// * `warnings` is an array of objects: the type.
-/// * `approval` only on a deny: `validate`. `approval` is an object: the type.
-/// * `transform.path` is present: the type. It parses:
-///   [`agent_hooks::parse_transform_path`], which is the same parser the wire
-///   decoder calls, so the two cannot accept different path languages.
-/// * `transform.value` may be any JSON including null: the type.
-/// * `result_labels` is an array of strings: the type.
-/// * `evidence` is an object that deserializes: the type.
-/// * decision and transform agree: `validate`.
-/// * `evidence` is within its size ceiling: `validate`.
-///
-/// Every wire check appears above. The ones marked "the type" need no code
-/// here because a typed `Verdict` cannot express the shape they reject. The
-/// checks also apply when the host supplies a typed verdict directly.
-///
-/// The agent-hooks checks are authoritative and are reused rather than
-/// restated, so this cannot drift from them. Two adjustments are needed for
-/// this call site.
-///
-/// `Verdict::validate` rejects any `host_error:` reason, because an interceptor
-/// must not forge a host error over the wire. A verdict reaching the accounting
-/// may instead have been synthesized by the host itself, which is exactly who
-/// owns that namespace, so a host that denies on its own interceptor timeout is
-/// well formed here.
-///
-/// That exemption covers a denial and nothing else. A `host_error:` reason
-/// states that something the host relied on failed, and the only sound reading
-/// of a failure is to withhold. An `allow` carrying one would release text on
-/// the strength of an evaluation that reports itself broken, and a `transform`
-/// carrying one would rewrite on the same basis, so both stay rejected.
-///
-/// The contract also does not check the transform path, since the runtime does
-/// that when it builds the verdict. A host may hand over a verdict from
-/// anywhere, so the path is parsed here with the same grammar the host will
-/// use at apply time. A path outside `$target` escapes the policy target and
-/// section 14 forbids it.
-fn verdict_shape_is_invalid(verdict: &Verdict) -> bool {
-    let host_authored_denial = verdict.decision == Decision::Deny
-        && verdict
-            .reason
-            .as_deref()
-            .is_some_and(|reason| reason.starts_with("host_error:"));
-    let contract_check = if host_authored_denial {
-        let mut without_reason = verdict.clone();
-        without_reason.reason = None;
-        without_reason.validate(SpecVersion::V0_1)
-    } else {
-        verdict.validate(SpecVersion::V0_1)
-    };
-    if contract_check.is_err() {
-        return true;
-    }
-    // The host-authored denial exemption applies only to its top-level reason.
-    if verdict
-        .warnings
-        .iter()
-        .filter_map(|warning| warning.reason.as_deref())
-        .any(|reason| {
-            RESERVED_REASON_PREFIXES
-                .iter()
-                .any(|prefix| reason.starts_with(prefix))
-        })
-    {
-        return true;
-    }
-    match &verdict.transform {
-        Some(transform) => agent_hooks::parse_transform_path(&transform.path).is_err(),
-        None => false,
-    }
-}
-
 /// Streaming parameters a host supplies once, before any payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSessionConfig {
@@ -1079,53 +983,6 @@ impl StreamSession {
         Ok(())
     }
 
-    /// Map a verdict onto an outcome and record it.
-    ///
-    /// `allow` clears, carrying any `warnings` through untouched, because a
-    /// warning is a recorded concern rather than a release decision.
-    /// `transform` records a `Transformed` outcome, which obliges the host to
-    /// apply `verdict.transform` to the policy target it evaluated before
-    /// emitting anything. The transform names a node under `$target`, not a
-    /// rune range, so it does not necessarily correspond to this span.
-    ///
-    /// A verdict whose shape AGENT-HOOKS-0.1 section 5 does not admit fails the
-    /// stream closed with [`StreamError::VerdictInvalid`] before its decision is
-    /// read.
-    ///
-    /// A `deny` denies, whether or not it carries an `approval` block. A deny
-    /// carrying one is liftable through the host's approval seam, defined in
-    /// AGENT-HOOKS-0.1 section 9, but lifting is a host
-    /// obligation that happens before the outcome reaches here, because a
-    /// session cannot hold its connection open across an out of band approval.
-    /// A host that runs an approval seam resolves the deny first and records
-    /// the resolved result through [`record_outcome`](Self::record_outcome).
-    /// One that hands an unresolved liftable deny to this method gets the
-    /// denial the verdict asked for, which is the conservative reading and
-    /// keeps the refused range on the terminal reason.
-    ///
-    /// The verdict is validated first, so a shape the contract forbids, such as
-    /// a `transform` carrying no transform body, fails closed rather than
-    /// clearing the span.
-    pub fn record_verdict(
-        &mut self,
-        task: &str,
-        span: &StreamSpan,
-        verdict: &Verdict,
-    ) -> Result<(), StreamError> {
-        if verdict_shape_is_invalid(verdict) {
-            if self.ended.is_some() {
-                return Err(StreamError::SessionClosed);
-            }
-            return Err(self.fail(StreamError::VerdictInvalid));
-        }
-        let outcome = match verdict.decision {
-            Decision::Allow => SegmentOutcome::Cleared,
-            Decision::Deny => SegmentOutcome::Denied,
-            Decision::Transform => SegmentOutcome::Transformed,
-        };
-        self.record_outcome(task, span, outcome)
-    }
-
     /// Validate and record an Agent Hooks 0.8 verdict object for the span's
     /// intervention point. A missing or malformed verdict settles the session
     /// with [`StreamError::VerdictInvalid`] and cannot advance a watermark.
@@ -1239,39 +1096,11 @@ mod tests {
     const REQ: StreamSourceType = StreamSourceType::UserRequest;
     const RES: StreamSourceType = StreamSourceType::ModelGenerated;
 
-    /// A transform verdict the agent-hooks contract accepts, which requires a
-    /// substitution body naming the node to rewrite.
-    fn transform_verdict() -> Verdict {
-        Verdict {
-            transform: Some(agent_hooks::Transform {
-                path: "$target.content".to_string(),
-                value: serde_json::Value::String("[redacted]".to_string()),
-            }),
-            ..verdict(Decision::Transform)
-        }
-    }
-
-    fn verdict(decision: Decision) -> Verdict {
-        Verdict {
-            decision,
-            reason: None,
-            message: None,
-            warnings: Vec::new(),
-            approval: None,
-            transform: None,
-            evidence: None,
-            result_labels: Vec::new(),
-        }
-    }
-
-    /// A `deny` carrying an `approval` block, which AGENT-HOOKS-0.1 section 9
-    /// makes liftable through the host's approval seam.
-    fn liftable_deny() -> Verdict {
-        Verdict {
-            approval: Some(serde_json::Map::new()),
-            ..verdict(Decision::Deny)
-        }
-    }
+    const ALLOW_JSON: &str = r#"{"decision":"allow"}"#;
+    const DENY_JSON: &str = r#"{"decision":"deny","reason":"blocked"}"#;
+    const POST_MODEL_TRANSFORM_JSON: &str = r#"{"decision":"transform","transform":{"response":{"content":"[redacted]","tool_calls":[],"finish_reason":"stop"}}}"#;
+    const LIFTABLE_DENY_JSON: &str =
+        r#"{"decision":"deny","reason":"requires_human","approval":{}}"#;
 
     fn config(tasks: &[&str], level: SafetyLevel) -> StreamSessionConfig {
         let tasks: Vec<String> = tasks.iter().map(|task| (*task).to_string()).collect();
@@ -1587,46 +1416,33 @@ mod tests {
     }
 
     #[test]
-    fn a_transform_leaving_the_policy_target_fails_closed() {
-        // Section 14 confines a transform to the policy target. The contract
-        // check does not parse the path, because the runtime does that when it
-        // builds a verdict, and a host may hand one over from anywhere.
-        let mut s = session(&["t"], SafetyLevel::Blocking);
-        s.observe(RES, 10).expect("observe");
-        let escaping = Verdict {
-            transform: Some(agent_hooks::Transform {
-                path: "$snapshot.messages".to_string(),
-                value: serde_json::Value::String("x".to_string()),
-            }),
-            ..verdict(Decision::Transform)
-        };
-        assert!(
-            escaping.validate(SpecVersion::V0_1).is_ok(),
-            "the contract check alone does not catch this"
-        );
-        let error = s
-            .record_verdict("t", &span(RES, 0, 10), &escaping)
-            .expect_err("a transform outside the policy target must fail closed");
-        assert_eq!(error, StreamError::VerdictInvalid);
+    fn a_wrong_point_or_legacy_transform_fails_closed() {
+        // An input transform replayed on a post_model_call span or a legacy 0.1
+        // path/value transform must fail closed with VerdictInvalid.
+        for invalid in [
+            r#"{"decision":"transform","transform":{"input":{"content":"x"}}}"#,
+            r#"{"decision":"transform","transform":{"path":"$snapshot.messages","value":"x"}}"#,
+        ] {
+            let mut s = session(&["t"], SafetyLevel::Blocking);
+            s.observe(RES, 10).expect("observe");
+            let error = s
+                .record_verdict_v08("t", &span(RES, 0, 10), Some(invalid))
+                .expect_err("a wrong-point or legacy transform must fail closed");
+            assert_eq!(error, StreamError::VerdictInvalid);
+            assert!(s.is_ended());
+        }
     }
 
     #[test]
     fn a_warning_may_carry_neither_reserved_prefix() {
-        // `runtime_error:` belongs to the runtime, and the screen applied to a
-        // policy's top level reason does not extend to a warning's, so without
-        // this check one could reach the record as a claim about who failed.
-        for prefix in ["runtime_error:", "host_error:"] {
+        for prefix in ["runtime_error:", "host_error:", "host_warning:"] {
             let mut s = session(&["t"], SafetyLevel::Blocking);
             s.observe(RES, 10).expect("observe");
-            let forged = Verdict {
-                warnings: vec![agent_hooks::Warning {
-                    reason: Some(format!("{prefix}policy_timeout")),
-                    message: None,
-                }],
-                ..verdict(Decision::Allow)
-            };
+            let forged = format!(
+                r#"{{"decision":"allow","warnings":[{{"reason":"{prefix}policy_timeout"}}]}}"#
+            );
             let error = s
-                .record_verdict("t", &span(RES, 0, 10), &forged)
+                .record_verdict_v08("t", &span(RES, 0, 10), Some(&forged))
                 .unwrap_err();
             assert_eq!(error, StreamError::VerdictInvalid, "for {prefix}");
             assert_eq!(s.advance(StreamTrack::Response), None, "for {prefix}");
@@ -1637,15 +1453,10 @@ mod tests {
     fn a_warning_may_never_carry_a_reserved_reason() {
         let mut s = session(&["t"], SafetyLevel::Blocking);
         s.observe(RES, 10).expect("observe");
-        let forged = Verdict {
-            warnings: vec![agent_hooks::Warning {
-                reason: Some("host_error:interceptor_timeout".to_string()),
-                message: None,
-            }],
-            ..verdict(Decision::Allow)
-        };
+        let forged =
+            r#"{"decision":"allow","warnings":[{"reason":"host_error:interceptor_timeout"}]}"#;
         let error = s
-            .record_verdict("t", &span(RES, 0, 10), &forged)
+            .record_verdict_v08("t", &span(RES, 0, 10), Some(forged))
             .expect_err("a forged reserved reason must fail closed");
         assert_eq!(error, StreamError::VerdictInvalid);
         assert_eq!(s.advance(StreamTrack::Response), None, "nothing released");
@@ -1653,47 +1464,26 @@ mod tests {
 
     #[test]
     fn only_a_denial_may_carry_a_host_error_reason() {
-        // A `host_error:` reason states that something the host relied on
-        // failed. Withholding is the only sound reading, so exempting the whole
-        // namespace from the contract check would let an allow release text on
-        // the strength of an evaluation reporting itself broken.
-        for decision in [Decision::Allow, Decision::Transform] {
+        for broken in [
+            r#"{"decision":"allow","reason":"host_error:interceptor_timeout"}"#,
+            r#"{"decision":"transform","reason":"host_error:interceptor_timeout","transform":{"response":{"content":"[redacted]"}}}"#,
+        ] {
             let mut s = session(&["t"], SafetyLevel::Blocking);
             s.observe(RES, 10).expect("observe");
-            let base = if decision == Decision::Transform {
-                transform_verdict()
-            } else {
-                verdict(decision)
-            };
-            let broken = Verdict {
-                reason: Some("host_error:interceptor_timeout".to_string()),
-                ..base
-            };
             let error = s
-                .record_verdict("t", &span(RES, 0, 10), &broken)
+                .record_verdict_v08("t", &span(RES, 0, 10), Some(broken))
                 .expect_err("a non denial carrying a host error reason must fail closed");
-            assert_eq!(error, StreamError::VerdictInvalid, "for {decision:?}");
-            assert_eq!(s.advance(StreamTrack::Response), None, "for {decision:?}");
+            assert_eq!(error, StreamError::VerdictInvalid, "for {broken}");
+            assert_eq!(s.advance(StreamTrack::Response), None, "for {broken}");
         }
     }
 
     #[test]
     fn a_host_synthesized_deny_is_a_well_formed_final_verdict() {
-        // The contract check rejects a `host_error:` reason so an interceptor
-        // cannot forge one over the wire. The host drives this profile and owns
-        // that namespace, so its own fail closed verdict must record as the
-        // denial it is rather than as a session fault that loses the range.
         let mut s = session(&["t"], SafetyLevel::Blocking);
         s.observe(RES, 10).expect("observe");
-        let host_deny = Verdict {
-            reason: Some("host_error:interceptor_timeout".to_string()),
-            ..verdict(Decision::Deny)
-        };
-        assert!(
-            host_deny.validate(SpecVersion::V0_1).is_err(),
-            "the contract check alone rejects this"
-        );
-        s.record_verdict("t", &span(RES, 0, 10), &host_deny)
+        let host_deny = r#"{"decision":"deny","reason":"host_error:interceptor_timeout"}"#;
+        s.record_verdict_v08("t", &span(RES, 0, 10), Some(host_deny))
             .expect("a host authored deny records as a denial");
         assert_eq!(
             s.end_reason(),
@@ -1703,6 +1493,21 @@ mod tests {
                 range: RuneRange { start: 0, end: 10 },
             })
         );
+
+        for bad in [
+            r#"{"decision":"deny","reason":"host_error:"}"#,
+            r#"{"decision":"deny","reason":"host_error:BAD!"}"#,
+            r#"{"decision":"transform","transform":{"response":{"content":1.0000000000000000001,"tool_calls":[],"finish_reason":"stop"}}}"#,
+        ] {
+            let mut s2 = session(&["t"], SafetyLevel::Blocking);
+            s2.observe(RES, 10).expect("observe");
+            assert_eq!(
+                s2.record_verdict_v08("t", &span(RES, 0, 10), Some(bad)),
+                Err(StreamError::VerdictInvalid),
+                "for {bad}"
+            );
+            assert!(s2.is_ended());
+        }
     }
 
     #[test]
@@ -1749,18 +1554,11 @@ mod tests {
 
     #[test]
     fn a_verdict_the_contract_forbids_fails_closed() {
-        // A transform decision carrying no transform body is invalid under
-        // AGENT-HOOKS-0.1 section 5. Clearing the span on it would release
-        // text on the strength of a substitution that does not exist.
         let mut s = session(&["t"], SafetyLevel::Blocking);
         s.observe(RES, 10).expect("observe");
-        let bodyless = verdict(Decision::Transform);
-        assert!(
-            bodyless.validate(SpecVersion::V0_1).is_err(),
-            "the contract rejects this shape"
-        );
+        let bodyless = r#"{"decision":"transform"}"#;
         let error = s
-            .record_verdict("t", &span(RES, 0, 10), &bodyless)
+            .record_verdict_v08("t", &span(RES, 0, 10), Some(bodyless))
             .expect_err("an invalid verdict must fail closed");
         assert_eq!(error, StreamError::VerdictInvalid);
         assert_eq!(error.reason(), VERDICT_INVALID_REASON);
@@ -1769,14 +1567,12 @@ mod tests {
 
     #[test]
     fn an_invalid_verdict_after_a_denial_does_not_overwrite_the_denial() {
-        // The validity check runs before the decision is read, so it must not
-        // let a late malformed verdict replace the reason the caller is owed.
         let mut s = session(&["t"], SafetyLevel::Blocking);
         s.observe(RES, 10).expect("observe");
         s.record_outcome("t", &span(RES, 0, 10), SegmentOutcome::Denied)
             .expect("denial records");
         let error = s
-            .record_verdict("t", &span(RES, 0, 10), &verdict(Decision::Transform))
+            .record_verdict_v08("t", &span(RES, 0, 10), Some(r#"{"decision":"transform"}"#))
             .expect_err("session is closed");
         assert_eq!(error, StreamError::SessionClosed);
         assert!(matches!(
@@ -1787,13 +1583,9 @@ mod tests {
 
     #[test]
     fn an_unresolved_liftable_deny_denies_and_keeps_its_range() {
-        // Resolving a liftable deny is a host obligation that happens before
-        // the outcome is recorded. One that arrives unresolved is taken at its
-        // word, which withholds the text and keeps the refused range on the
-        // terminal reason rather than reporting a session fault.
         let mut s = session(&["t"], SafetyLevel::Blocking);
         s.observe(RES, 10).expect("observe");
-        s.record_verdict("t", &span(RES, 0, 10), &liftable_deny())
+        s.record_verdict_v08("t", &span(RES, 0, 10), Some(LIFTABLE_DENY_JSON))
             .expect("a liftable deny records as a denial");
         assert_eq!(
             s.end_reason(),
@@ -2185,35 +1977,39 @@ mod tests {
 
     #[test]
     fn verdicts_map_onto_outcomes() {
-        for (decision, clears) in [(Decision::Allow, true), (Decision::Deny, false)] {
+        for (raw, expected) in [
+            (ALLOW_JSON, "allow"),
+            (DENY_JSON, "deny"),
+            (POST_MODEL_TRANSFORM_JSON, "transform"),
+        ] {
             let mut s = session(&["safety"], SafetyLevel::Blocking);
             s.observe(RES, 10).expect("observe");
-            s.record_verdict("safety", &span(RES, 0, 10), &verdict(decision))
+            s.record_verdict_v08("safety", &span(RES, 0, 10), Some(raw))
                 .expect("verdict records");
-            if clears {
-                assert_eq!(s.advance(StreamTrack::Response), Some(10), "{decision:?}");
-            } else {
-                assert!(
-                    matches!(s.end_reason(), Some(StreamEndReason::Denied { .. })),
-                    "{decision:?} must deny"
-                );
+            match expected {
+                "allow" => assert_eq!(s.advance(StreamTrack::Response), Some(10)),
+                "deny" => assert!(matches!(
+                    s.end_reason(),
+                    Some(StreamEndReason::Denied { .. })
+                )),
+                "transform" => {
+                    assert!(matches!(
+                        s.end_reason(),
+                        Some(StreamEndReason::Rewritten { .. })
+                    ));
+                    assert!(s.transformed());
+                }
+                _ => unreachable!(),
             }
         }
     }
 
     #[test]
     fn an_allow_carrying_warnings_still_clears() {
-        // A warning is a recorded concern, not a release decision. Under the
-        // three decision contract a former `warn` arrives as this shape, so it
-        // must clear exactly as a bare allow does.
         let mut s = session(&["safety"], SafetyLevel::Blocking);
         s.observe(RES, 10).expect("observe");
-        let mut warned = verdict(Decision::Allow);
-        warned.warnings.push(agent_hooks::Warning {
-            reason: Some("content.borderline".to_string()),
-            message: Some("a recorded concern".to_string()),
-        });
-        s.record_verdict("safety", &span(RES, 0, 10), &warned)
+        let warned = r#"{"decision":"allow","warnings":[{"reason":"content.borderline","message":"a recorded concern"}]}"#;
+        s.record_verdict_v08("safety", &span(RES, 0, 10), Some(warned))
             .expect("an allow with warnings clears");
         assert_eq!(s.advance(StreamTrack::Response), Some(10));
         assert_eq!(s.finish().reason, StreamEndReason::Complete);

@@ -163,12 +163,12 @@ Credential providers/signers and the separate optional Azure adapter remain
 independent of poller/source selection. YAML only selects registered provider
 keys/options, never executable imports.
 
-Managed integration uses capability 1 in both distributions and lazy optional
+Managed integration uses capability 2 in both distributions and lazy optional
 exports. Old-core/new-optional low-level imports remain supported; managed access
 fails explicitly. New-core/old-optional valid remote activation raises
 `RemotePolicyDependencyError`, while local activation remains available.
 The polling package requires the core release it is published with, which is the
-first release that carries capability 1. An older published core does not.
+first release that carries capability 2. An older published core does not.
 The release checklist is in [RELEASING.md](../RELEASING.md).
 
 ## HTTP request and response

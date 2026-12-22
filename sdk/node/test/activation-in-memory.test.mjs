@@ -12,16 +12,16 @@ import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 
+import { V08ContextBuilder } from "./helpers/v08.mjs";
+
 const require = (await import("node:module")).createRequire(import.meta.url);
 const { ActivatedPolicy } = require("../dist/index.js");
-const { AgentContextBuilder } = require("@responsibleai/agent-hooks");
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "rego");
 const manifestPath = path.join(fixtures, "manifest.yaml");
 const manifestYaml = fs.readFileSync(manifestPath, "utf8");
 
-const context = () =>
-  new AgentContextBuilder({ agentId: "a", framework: "test", sessionId: "s" }).input("hello");
+const context = () => new V08ContextBuilder().input("hello");
 
 const module = (allow) => `package gate
 

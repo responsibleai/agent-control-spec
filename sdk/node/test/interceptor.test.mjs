@@ -14,17 +14,15 @@ import { createServer } from "node:http";
 import fs from "node:fs";
 import path from "node:path";
 
+import { V08ContextBuilder, withTimeout } from "./helpers/v08.mjs";
+
 const require = (await import("node:module")).createRequire(import.meta.url);
-const { AcsInterceptor } = require("../dist/index.js");
-const { AgentContextBuilder, InterceptionEmitter, EnforcementMode } = require(
-  "@responsibleai/agent-hooks",
-);
+const { AcsInterceptor, ActivatedPolicy } = require("../dist/index.js");
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const manifest = path.join(here, "fixtures", "manifest.yaml");
 
-const builder = () =>
-  new AgentContextBuilder({ agentId: "a", framework: "test", sessionId: "s" });
+const builder = () => new V08ContextBuilder();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -159,33 +157,80 @@ test("maxConcurrency must be a positive integer", () => {
   }
 });
 
-test("registers with an agent-hooks emitter end to end", async () => {
-  const emitter = new InterceptionEmitter(EnforcementMode.Enforce);
-  emitter.register(AcsInterceptor.fromPath(manifest), "acs");
-  const b = builder();
+test("0.8 whole-member transform projection and trusted agentId enforcement", async () => {
+  const transformManifest = path.join(workdir, "transform.yaml");
+  fs.writeFileSync(
+    transformManifest,
+    `agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  cap:
+    type: test
+    verdict:
+      decision: transform
+      transform:
+        path: "$target.amount"
+        value: 100
+intervention_points:
+  pre_tool_call:
+    policy_target: "$.tool_call.args"
+    policy:
+      id: cap
+`,
+    "utf8",
+  );
+  const acs = AcsInterceptor.fromPath(transformManifest);
+  const verdict = await acs.intercept(
+    builder().preToolCall("c1", "issue_refund", { order_id: "A-1003", amount: 150 }),
+  );
+  assert.equal(verdict.decision, "transform");
+  assert.deepEqual(verdict.transform, { args: { order_id: "A-1003", amount: 100 } });
 
-  const allowed = await emitter.emitUnchecked(b.input("hello"));
-  assert.equal(allowed.verdict.decision, "allow");
+  // Non-finite numbers are rejected at the JS boundary instead of becoming null.
+  await assert.rejects(
+    acs.intercept(builder().preToolCall("c2", "issue_refund", { amount: Number.NaN })),
+    TypeError,
+  );
+  assert.throws(
+    () => acs.interceptSync(builder().preToolCall("c2", "issue_refund", { amount: Number.POSITIVE_INFINITY })),
+    TypeError,
+  );
 
-  const denied = await emitter.emitUnchecked(b.preToolCall("t1", "search", { q: "x" }));
-  assert.equal(denied.verdict.decision, "deny");
-  assert.equal(denied.verdict.reason, "blocked_by_policy");
-  // Attribution pins the wiring (fields available in the published
-  // agent-hooks 0.1.0-alpha.2; newer record fields arrive with its
-  // next release).
-  assert.equal(denied.decided_by, 0);
-  assert.equal(denied.identity_provider, "jcs-sha256");
+  // Trusted agentId strips untrusted request agent and envelope.agent.
+  assert.throws(() => AcsInterceptor.fromPath(manifest, { agentId: "   " }), RangeError);
+  const seen = [];
+  const gated = AcsInterceptor.fromPath(writeCustomPolicyManifest("agent-id"), {
+    agentId: "trusted-node-agent",
+    policyDispatcher: (invocation) => {
+      seen.push(invocation.input.snapshot.agent ?? null);
+      return { decision: "allow" };
+    },
+  });
+  const spoofed = {
+    ...builder().input("hello"),
+    agent: { id: "spoofed", role: "admin" },
+    envelope: { agent: { id: "spoofed-env" } },
+  };
+  assert.equal((await gated.intercept(spoofed)).decision, "allow");
+  assert.deepEqual(seen, [{ id: "trusted-node-agent" }]);
+
+  // Without agentId, untrusted agent is still stripped.
+  const anonymous = ActivatedPolicy.activate(writeCustomPolicyManifest("anon-agent-id"), {
+    policyDispatcher: (invocation) => {
+      seen.push(invocation.input.snapshot.agent ?? null);
+      return { decision: "allow" };
+    },
+  });
+  assert.equal(anonymous.evaluate("input", spoofed).decision, "allow");
+  assert.equal(seen[1], null);
 });
 
 // ---------------------------------------------------------------------
 // The point of the async path: a dispatcher that never answers cannot
-// hold the emission past the emitter's deadline. The emitter records its
-// own `host_error:interceptor_timeout` deny on time, and the event loop
-// keeps turning while the evaluation is stuck, which is what lets the
-// timer fire at all.
+// hold the emission past a host deadline. The event loop keeps turning
+// while the evaluation is stuck, which is what lets timers fire.
 // ---------------------------------------------------------------------
 
-test("the emitter timeout preempts a hung host dispatcher", async () => {
+test("a host timeout preempts a hung host dispatcher", async () => {
   const hang = gate();
   const acs = AcsInterceptor.fromPath(writeCustomPolicyManifest("hung-dispatcher"), {
     policyDispatcher: async () => {
@@ -193,19 +238,17 @@ test("the emitter timeout preempts a hung host dispatcher", async () => {
       return { decision: "allow" };
     },
   });
-  const emitter = new InterceptionEmitter(EnforcementMode.Enforce, null, 100);
-  emitter.register(acs, "acs");
 
   let ticked = false;
   setTimeout(() => {
     ticked = true;
   }, 20);
   const started = Date.now();
-  const record = await emitter.emitUnchecked(builder().input("hello"));
+  const verdict = await withTimeout(acs.intercept(builder().input("hello")), 100);
   const elapsed = Date.now() - started;
 
-  assert.equal(record.verdict.decision, "deny");
-  assert.equal(record.verdict.reason, "host_error:interceptor_timeout");
+  assert.equal(verdict.decision, "deny");
+  assert.equal(verdict.reason, "host_error:interceptor_timeout");
   assert.ok(elapsed < 1500, `timeout deny took ${elapsed} ms`);
   assert.equal(ticked, true, "a timer must fire while the evaluation is blocked");
 
@@ -214,7 +257,7 @@ test("the emitter timeout preempts a hung host dispatcher", async () => {
   hang.open();
 });
 
-test("the emitter timeout preempts a blocked bundled annotator", async () => {
+test("a host timeout preempts a blocked bundled annotator", async () => {
   // The server holds every request open, so the engine blocks inside
   // its own HTTP call on the evaluation thread. No JS callback is involved:
   // this proves the native evaluation itself left the JS thread.
@@ -224,15 +267,13 @@ test("the emitter timeout preempts a blocked bundled annotator", async () => {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const acs = AcsInterceptor.fromPath(writeEndpointManifest(server.address().port));
-  const emitter = new InterceptionEmitter(EnforcementMode.Enforce, null, 100);
-  emitter.register(acs, "acs");
 
   const started = Date.now();
-  const record = await emitter.emitUnchecked(builder().input("hello"));
+  const verdict = await withTimeout(acs.intercept(builder().input("hello")), 100);
   const elapsed = Date.now() - started;
 
-  assert.equal(record.verdict.decision, "deny");
-  assert.equal(record.verdict.reason, "host_error:interceptor_timeout");
+  assert.equal(verdict.decision, "deny");
+  assert.equal(verdict.reason, "host_error:interceptor_timeout");
   assert.ok(elapsed < 1500, `timeout deny took ${elapsed} ms`);
   // The JS thread accepted the engine's request while the engine waited
   // on it, so the loop was free the whole time.
@@ -262,15 +303,20 @@ test("process.exit() does not wait for a dispatcher that never settles", async (
     `import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { AcsInterceptor } = require(${JSON.stringify(path.join(here, "..", "dist", "index.js"))});
-const { AgentContextBuilder, InterceptionEmitter, EnforcementMode } = require("@responsibleai/agent-hooks");
 const acs = AcsInterceptor.fromPath(${JSON.stringify(writeCustomPolicyManifest("never-settles"))}, {
   policyDispatcher: () => new Promise(() => {}),
 });
-const emitter = new InterceptionEmitter(EnforcementMode.Enforce, null, 100);
-emitter.register(acs, "acs");
-const ctx = new AgentContextBuilder({ agentId: "a", framework: "test", sessionId: "s" }).input("hello");
-const record = await emitter.emitUnchecked(ctx);
-console.log(record.verdict.reason);
+const ctx = {
+  spec: "agent-hooks/0.8",
+  timestamp: "2026-01-01T00:00:00Z",
+  interception_point: "input",
+  input: { role: "user", content: "hello" },
+};
+const verdict = await Promise.race([
+  acs.intercept(ctx),
+  new Promise((resolve) => setTimeout(() => resolve({ decision: "deny", reason: "host_error:interceptor_timeout" }), 100)),
+]);
+console.log(verdict.reason);
 process.exit(0);
 `,
     "utf8",
@@ -329,10 +375,7 @@ test("the concurrency cap denies with acs_async_capacity_exceeded", async () => 
   assert.equal((await acs.intercept(builder().input("three"))).decision, "allow");
 });
 
-test("the cap deny passes the emitter's verdict gate as written", async () => {
-  // The reason is registered in spec/reserved-reasons.json for the ACS
-  // async adapter, so the §5 gate must keep it rather than rewrite it
-  // as a host error.
+test("concurrent calls past the cap return acs_async_capacity_exceeded", async () => {
   const hang = gate();
   const acs = AcsInterceptor.fromPath(writeCustomPolicyManifest("capped-emitter"), {
     maxConcurrency: 1,
@@ -341,18 +384,110 @@ test("the cap deny passes the emitter's verdict gate as written", async () => {
       return { decision: "allow" };
     },
   });
-  const emitter = new InterceptionEmitter(EnforcementMode.Enforce);
-  emitter.register(acs, "acs");
 
   const both = Promise.all([
-    emitter.emitUnchecked(builder().input("one")),
-    emitter.emitUnchecked(builder().input("two")),
+    acs.intercept(builder().input("one")),
+    acs.intercept(builder().input("two")),
   ]);
   await sleep(20);
   hang.open();
-  const reasons = (await both).map((record) => [record.verdict.decision, record.verdict.reason ?? null]);
+  const reasons = (await both).map((verdict) => [verdict.decision, verdict.reason ?? null]);
   assert.deepEqual(reasons.sort(), [
     ["allow", null],
     ["deny", "runtime_error:acs_async_capacity_exceeded"],
   ]);
+});
+
+test("result_labels round-trip and invalid spec or 0.8 schema fails closed before dispatch", async () => {
+  let dispatched = 0;
+  const manifestPath = path.join(workdir, "ifc-and-v08-validation.yaml");
+  fs.writeFileSync(
+    manifestPath,
+    `agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  ifc:
+    type: custom
+    adapter: host
+intervention_points:
+  post_tool_call:
+    policy_target: "$.tool_result"
+    policy:
+      id: ifc
+  pre_model_call:
+    policy_target: "$.messages"
+    policy:
+      id: ifc
+`,
+    "utf8",
+  );
+  const acs = AcsInterceptor.fromPath(manifestPath, {
+    policyDispatcher: () => {
+      dispatched += 1;
+      return { decision: "allow", result_labels: ["pii", "internal"] };
+    },
+  });
+
+  const allowed = await acs.intercept(builder().postToolCall("c1", "read_db", {}, "ssn=123"));
+  assert.equal(dispatched, 1);
+  assert.equal(allowed.decision, "allow");
+  assert.deepEqual(allowed.result_labels, ["pii", "internal"]);
+
+  const v01 = await acs.intercept({
+    ...builder().postToolCall("c1", "read_db", {}, "x"),
+    spec: "agent-hooks/0.1",
+  });
+  assert.equal(v01.decision, "deny");
+  assert.equal(v01.reason, "runtime_error:request_invalid");
+
+  const badModel = await acs.intercept({
+    spec: "agent-hooks/0.8",
+    timestamp: "2026-01-01T00:00:00Z",
+    interception_point: "pre_model_call",
+    model: "string-not-object",
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(badModel.decision, "deny");
+  assert.equal(badModel.reason, "runtime_error:request_invalid");
+  assert.equal(dispatched, 1);
+});
+
+test("StreamSession.recordVerdict accepts valid response extensions and settles on invalid extensions", () => {
+  const { StreamSession } = require("../dist/index.js");
+  const config = {
+    safetyLevel: "blocking",
+    responseTasks: ["guard"],
+  };
+  const ok = new StreamSession(config);
+  ok.observeText("model_generated", "abcd");
+  ok.recordVerdict("guard", "model_generated", 0, 4, {
+    verdict: { decision: "allow" },
+    decision: "ignored-unknown-outer-member",
+    extensions: { acme: { checked: true }, vendor: "v1" },
+    future_field: true,
+  });
+  assert.equal(ok.advance("response"), 4);
+
+  const okUndefExt = new StreamSession(config);
+  okUndefExt.observeText("model_generated", "abcd");
+  okUndefExt.recordVerdict("guard", "model_generated", 0, 4, {
+    verdict: { decision: "allow" },
+    extensions: undefined,
+  });
+  assert.equal(okUndefExt.advance("response"), 4);
+
+  for (const badEnvelope of [
+    { verdict: { decision: "allow" }, extensions: { BadKey: {} } },
+    { verdict: { decision: "allow" }, extensions: null },
+    { verdict: { decision: "allow" }, extensions: { acme: { x: Number.NaN } } },
+    { verdict: { decision: "allow" }, extensions: { acme: { n: Number.MAX_SAFE_INTEGER + 1 } } },
+    { verdict: { decision: "allow" }, extensions: { acme: "\uD800" } },
+    { verdict: { decision: "allow" }, extensions: { acme: "x".repeat(70_000) } },
+  ]) {
+    const bad = new StreamSession(config);
+    bad.observeText("model_generated", "abcd");
+    assert.throws(() =>
+      bad.recordVerdict("guard", "model_generated", 0, 4, badEnvelope),
+    );
+    assert.equal(bad.advance("response"), null);
+  }
 });

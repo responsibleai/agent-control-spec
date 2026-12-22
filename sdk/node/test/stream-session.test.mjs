@@ -245,8 +245,6 @@ test("recordVerdict routes an allow verdict as a clear", () => {
   s.observeText("model_generated", "hello");
   s.recordVerdict("safety", "model_generated", 0, 5, {
     decision: "allow",
-    warnings: [],
-    result_labels: [],
   });
   assert.equal(s.advance("response"), 5);
   assert.equal(s.finish().isClean, true);
@@ -261,13 +259,49 @@ test("recordVerdict deny ends the session with the engine's terminal reason", ()
   s.recordVerdict("safety", "model_generated", 0, 5, {
     decision: "deny",
     reason: "policy_blocked",
-    warnings: [],
-    result_labels: [],
   });
   const completion = s.finish();
   assert.equal(completion.reason.kind, "denied");
   assert.equal(completion.reason.task, "safety");
   assert.equal(completion.isClean, false);
+});
+
+test("recordVerdict accepts a 0.8 post_model_call transform and settles malformed verdicts closed", () => {
+  const rewritten = new StreamSession({
+    safetyLevel: "blocking",
+    responseTasks: ["safety"],
+  });
+  rewritten.observeText("model_generated", "hello");
+  rewritten.recordVerdict("safety", "model_generated", 0, 5, {
+    verdict: {
+      decision: "transform",
+      transform: {
+        response: { content: "[redacted]", tool_calls: [], finish_reason: "stop" },
+      },
+    },
+  });
+  assert.equal(rewritten.isTransformed(), true);
+  assert.equal(rewritten.finish().reason.kind, "rewritten");
+
+  for (const bad of [
+    null,
+    "not-an-object",
+    { decision: "transform" },
+    { decision: "transform", transform: { input: { content: "wrong point" } } },
+    { decision: "transform", transform: { path: "$target", value: "legacy" } },
+    { decision: "allow", warnings: [{ reason: "runtime_error:forged" }] },
+    { decision: "allow", extra_number: Number.NaN },
+  ]) {
+    const s = new StreamSession({
+      safetyLevel: "blocking",
+      responseTasks: ["safety"],
+    });
+    s.observeText("model_generated", "hello");
+    assert.throws(() => s.recordVerdict("safety", "model_generated", 0, 5, bad));
+    assert.equal(s.isEnded(), true);
+    assert.equal(s.safeOffset("response"), null);
+    assert.equal(s.finish().reason.reason, "host_error:verdict_invalid");
+  }
 });
 
 test("transform before any release ends the session rewritten under a withholding level", () => {

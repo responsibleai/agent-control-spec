@@ -30,6 +30,8 @@ def test_the_payments_example_runs_and_enforces():
     assert "input with a password" in out
     assert "deny  reason=credential_in_prompt" in out
     assert "approval=required" in out
-    assert "transform=$target.content='Sent from [REDACTED] as requested.'" in out
+    assert (
+        "transform={'output': {'content': 'Sent from [REDACTED] as requested.'}}" in out
+    )
     # And the reader is told the output needs review.
     assert "draft for review" in out

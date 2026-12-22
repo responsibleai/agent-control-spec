@@ -1,9 +1,9 @@
 # Agent Control Specification Node wrapper
 
 `@responsibleai/agent-control-spec` wraps the ACS policy decision
-engine as an [agent-hooks](https://github.com/responsibleai/agent-hooks)
-interceptor. A host registers `AcsInterceptor` with its agent-hooks
-emitter; every failure path is fail-closed (`runtime_error:*` deny).
+engine for the [Agent Hooks 0.8](https://github.com/responsibleai/agent-hooks)
+wire contract (`spec: "agent-hooks/0.8"`). Every evaluation failure is
+fail-closed (`runtime_error:*` deny).
 
 ## Install
 
@@ -26,8 +26,8 @@ What the install provides:
   - `@responsibleai/agent-control-spec-darwin-x64`: macOS x64
   - `@responsibleai/agent-control-spec-darwin-arm64`: macOS arm64
   - `@responsibleai/agent-control-spec-win32-x64-msvc`: Windows x64
-- `@responsibleai/agent-hooks` as a dependency, with binaries for the
-  same five platforms.
+- Zero runtime JavaScript dependencies: Agent Hooks 0.8 validation and
+  whole-member transform projection run in the native Rust engine.
 - Node.js 20 or newer.
 - No musl (Alpine) binary and no source build on install. Another
   platform builds from a checkout: `npm ci && npm run build` in
@@ -36,11 +36,15 @@ What the install provides:
 ## Usage
 
 ```ts
-import { AcsInterceptor } from "@responsibleai/agent-control-spec";
-import { AgentContextBuilder, InterceptionEmitter } from "@responsibleai/agent-hooks";
+import { AGENT_HOOKS_SPEC, AcsInterceptor } from "@responsibleai/agent-control-spec";
 
-const emitter = new InterceptionEmitter();
-emitter.register(AcsInterceptor.fromPath("manifest.yaml"), "acs");
+const acs = AcsInterceptor.fromPath("manifest.yaml", { agentId: "demo-agent" });
+const verdict = await acs.intercept({
+  spec: AGENT_HOOKS_SPEC,
+  timestamp: "2026-01-01T00:00:00Z",
+  interception_point: "pre_tool_call",
+  tool_call: { id: "call-1", name: "issue_refund", args: { order_id: "A-1001", amount: 150 } },
+});
 ```
 
 Zero-config construction: bundled annotators; Rego policies through the
@@ -51,10 +55,17 @@ annotators make HTTPS calls during evaluation when the manifest declares
 annotators, and evaluation blocks for the annotator budget. A manifest
 with no annotators makes no network call.
 
-`intercept` evaluates on a thread of its own and returns a Promise, so
-the emitter's timeout can preempt the engine and any dispatcher that
-awaits, and host dispatchers may return a Promise; `interceptSync`
-evaluates inline on the JS thread, which nothing can preempt.
+`intercept` evaluates on a dedicated worker thread and returns a Promise,
+so a host deadline (for example `Promise.race` with a fail-closed timeout
+returning `{ decision: "deny", reason: "host_error:interceptor_timeout" }`)
+can bound the caller's wait without blocking the event loop; `interceptSync`
+evaluates inline on the JS thread, which nothing can preempt. Note that a
+`Promise.race` timeout stops only the caller's wait, not an already-running
+native thread or async custom dispatcher: the evaluation keeps its
+`maxConcurrency` slot until it finishes, so custom dispatchers must enforce
+finite deadlines. Pass trusted host identity via `{ agentId }` on
+`AcsInterceptor` or `ActivatedPolicy`; untrusted request `agent` /
+`envelope.agent` fields are stripped before evaluation.
 
 ## Activating a policy version
 

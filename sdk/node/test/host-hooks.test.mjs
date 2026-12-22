@@ -18,6 +18,8 @@ import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 
+import { V08ContextBuilder } from "./helpers/v08.mjs";
+
 const require = (await import("node:module")).createRequire(import.meta.url);
 const {
   AcsInterceptor,
@@ -27,15 +29,13 @@ const {
   validateArtifacts,
   validateManifestDetailed,
 } = require("../dist/index.js");
-const { AgentContextBuilder } = require("@responsibleai/agent-hooks");
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtureManifestPath = path.join(here, "fixtures", "manifest.yaml");
 const sharedFixtures = path.resolve(here, "..", "..", "..", "fixtures");
 const pinnedPromptManifest = path.join(sharedFixtures, "pinned-prompt.yaml");
 
-const builder = () =>
-  new AgentContextBuilder({ agentId: "a", framework: "test", sessionId: "s" });
+const builder = () => new V08ContextBuilder();
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

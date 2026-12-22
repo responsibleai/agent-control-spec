@@ -16,8 +16,7 @@ use agent_control_spec::dispatchers::{
 };
 use agent_control_spec::runtime::PolicyDispatcher;
 use agent_control_spec::telemetry::{NoopTelemetrySink, TelemetryEvent, TelemetrySink};
-use agent_control_spec::wire;
-use agent_control_spec::Verdict;
+use agent_control_spec::wire::{self, HookIdentity, MissingPointBehavior, PointMismatchBehavior};
 use agent_control_spec::{
     ActivatedPolicy, InMemoryRegoBundle, InterceptionPoint, JsonValue, Limits, Manifest,
     PreparedPolicyInvocation, Runtime, RuntimeError, SegmentOutcome, StreamError, StreamSession,
@@ -43,6 +42,7 @@ use std::sync::{mpsc, Arc, Mutex};
 /// keeps the engine alive after JS has dropped the handle.
 pub struct Handle {
     runtime: Arc<Runtime>,
+    agent_id: Option<String>,
 }
 
 /// Handle to one activated policy version.
@@ -53,6 +53,7 @@ pub struct Handle {
 /// compiling the bundle.
 pub struct PolicyHandle {
     policy: ActivatedPolicy,
+    agent_id: Option<String>,
 }
 
 fn err(message: String) -> napi::Error {
@@ -505,17 +506,13 @@ fn build_telemetry(
     })
 }
 
-/// Decode `context_json` and require a JSON object. Runs on the JS
-/// thread for every evaluation entry point, so a boundary problem throws
-/// synchronously whichever one the caller used.
-fn context_snapshot(context_json: &Utf16String) -> napi::Result<Value> {
-    let context_json = decode("context_json", context_json)?;
-    let snapshot: Value = serde_json::from_str(&context_json)
-        .map_err(|e| err(format!("context_json does not parse: {e}")))?;
-    if !snapshot.is_object() {
-        return Err(err("context_json must be a JSON object".to_string()));
-    }
-    Ok(snapshot)
+fn parse_agent_id(value: Option<Utf16String>) -> napi::Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let raw = decode("agentId", &value)?;
+    wire::validate_agent_id(Some(&raw)).map_err(|e| err(e.to_string()))?;
+    Ok(Some(raw))
 }
 
 /// Build a runtime handle from a manifest path using the zero-config
@@ -533,12 +530,13 @@ pub fn interceptor_new(manifest_path: Utf16String) -> napi::Result<External<Hand
     .map_err(|e| err(format!("{e}")))?;
     Ok(External::new(Handle {
         runtime: Arc::new(runtime),
+        agent_id: None,
     }))
 }
 
 /// Build a runtime handle from a manifest path, optionally overriding
 /// the annotator dispatcher, policy dispatcher, telemetry sink, perf
-/// telemetry level, and resource caps.
+/// telemetry level, resource caps, and trusted host agent identifier.
 ///
 /// Every callback is optional: absent means keep the zero-config
 /// default for that slot. Callbacks cross the boundary as JSON strings,
@@ -566,7 +564,7 @@ pub fn interceptor_new(manifest_path: Utf16String) -> napi::Result<External<Hand
 /// `policy_invocation_failed`) rather than silently reading as "no
 /// annotation".
 #[napi]
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn interceptor_new_with_hooks(
     env: Env,
     manifest_path: Utf16String,
@@ -575,10 +573,12 @@ pub fn interceptor_new_with_hooks(
     telemetry_sink: Option<FunctionRef<FnArgs<(String,)>, Unknown<'static>>>,
     perf_telemetry: Option<Utf16String>,
     limits_json: Option<Utf16String>,
+    agent_id: Option<Utf16String>,
 ) -> napi::Result<External<Handle>> {
     let manifest_path = decode("manifest_path", &manifest_path)?;
     let perf = parse_perf(perf_telemetry)?;
     let limits = parse_limits(limits_json)?;
+    let agent_id = parse_agent_id(agent_id)?;
     // The host's caps bound manifest loading too: `max_extends_depth`
     // and the URL caps apply while the `extends` chain is resolved.
     let manifest =
@@ -600,11 +600,13 @@ pub fn interceptor_new_with_hooks(
     .map_err(|e| err(format!("{e}")))?;
     Ok(External::new(Handle {
         runtime: Arc::new(runtime),
+        agent_id,
     }))
 }
 
-/// Evaluate one agent context (JSON object per AGENT-HOOKS-0.1 §4) on
-/// the calling JS thread and return the verdict as wire JSON.
+/// Evaluate one Agent Hooks 0.8 request object on the calling JS thread
+/// and return the schema-validated `{ "verdict": ... }` response as
+/// wire JSON.
 ///
 /// The call blocks the JS thread until the engine returns, so no timer
 /// can preempt it. `intercept_async` is the preemptable entry point.
@@ -614,25 +616,33 @@ pub fn intercept(
     handle: &External<Handle>,
     context_json: Utf16String,
 ) -> napi::Result<String> {
-    let snapshot = context_snapshot(&context_json)?;
+    let raw = decode("context_json", &context_json)?;
+    let prepared = wire::parse_hook_request(&raw, None).map_err(|e| err(e.to_string()))?;
     // The engine may call a host dispatcher synchronously from inside
     // `evaluate`; the scope publishes the current napi env for that
     // callback and is torn down before we return.
     let _scope = EnvScope::enter(&env);
-    let verdict = handle.runtime.evaluate(&snapshot).verdict;
-    serde_json::to_string(&verdict).map_err(|e| err(format!("verdict serialization failed: {e}")))
+    wire::evaluate_hook_request(
+        prepared,
+        HookIdentity::StripAndInject(handle.agent_id.as_deref()),
+        MissingPointBehavior::FailClosedDeny,
+        PointMismatchBehavior::FailClosedDeny,
+        |_point, snapshot| handle.runtime.evaluate(&snapshot),
+    )
+    .map_err(|e| err(e.to_string()))
 }
 
-/// Evaluate one agent context on a thread of its own and resolve the
-/// verdict as wire JSON.
+/// Evaluate one Agent Hooks 0.8 request object on a thread of its own
+/// and resolve the schema-validated `{ "verdict": ... }` response as
+/// wire JSON.
 ///
 /// The context is decoded and checked here, on the JS thread, so a
 /// boundary problem throws synchronously as it does for `intercept`.
 /// Evaluation then runs off the JS thread, which stays free to run
-/// timers and host callbacks, so an agent-hooks emitter timeout can
-/// preempt a slow evaluation. The promise rejects only if the engine
-/// panics or no thread could be started; every evaluation failure is a
-/// fail-closed `deny` verdict.
+/// timers and host callbacks, so a host timeout can preempt a slow
+/// evaluation. The promise rejects only if the engine panics or no
+/// thread could be started; every evaluation failure is a fail-closed
+/// `deny` verdict.
 ///
 /// The thread is the binding's own, not a libuv worker. A hung
 /// dispatcher then holds one thread rather than a share of the pool
@@ -646,9 +656,11 @@ pub fn intercept_async<'env>(
     handle: &External<Handle>,
     context_json: Utf16String,
 ) -> napi::Result<Object<'env>> {
-    let snapshot = context_snapshot(&context_json)?;
+    let raw = decode("context_json", &context_json)?;
+    let prepared = wire::parse_hook_request(&raw, None).map_err(|e| err(e.to_string()))?;
     let (deferred, promise) = env.create_deferred::<String, _>()?;
     let runtime = Arc::clone(&handle.runtime);
+    let agent_id = handle.agent_id.clone();
     // Clones of a deferred share one promise: the first to settle wins
     // and the other is a no-op. This clone settles it if no thread
     // could be started, since the closure, and the deferred inside it,
@@ -658,18 +670,18 @@ pub fn intercept_async<'env>(
         .name("acs-evaluation".to_string())
         .spawn(move || {
             // No napi env is published on this thread, so host
-            // dispatchers take their threadsafe path. The engine turns
-            // every evaluation failure, including a panicking
-            // dispatcher, into a fail-closed deny; a panic that still
-            // escapes rejects the promise, which the emitter records as
-            // `host_error:interceptor_failed`.
-            let outcome =
-                std::panic::catch_unwind(AssertUnwindSafe(|| runtime.evaluate(&snapshot).verdict))
-                    .map_err(|_| err("engine panicked during evaluation".to_string()))
-                    .and_then(|verdict| {
-                        serde_json::to_string(&verdict)
-                            .map_err(|e| err(format!("verdict serialization failed: {e}")))
-                    });
+            // dispatchers take their threadsafe path.
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                wire::evaluate_hook_request(
+                    prepared,
+                    HookIdentity::StripAndInject(agent_id.as_deref()),
+                    MissingPointBehavior::FailClosedDeny,
+                    PointMismatchBehavior::FailClosedDeny,
+                    |_point, snapshot| runtime.evaluate(&snapshot),
+                )
+            }))
+            .map_err(|_| err("engine panicked during evaluation".to_string()))
+            .and_then(|res| res.map_err(|e| err(e.to_string())));
             match outcome {
                 Ok(wire) => deferred.resolve(move |_env: Env| Ok(wire)),
                 Err(error) => deferred.reject(error),
@@ -715,7 +727,10 @@ pub fn policy_activate(manifest_path: Utf16String) -> napi::Result<External<Poli
         Arc::new(BindingPolicyDispatcher::new()),
     )
     .map_err(|e| err(format!("{e}")))?;
-    Ok(External::new(PolicyHandle { policy }))
+    Ok(External::new(PolicyHandle {
+        policy,
+        agent_id: None,
+    }))
 }
 
 /// Activate a manifest and its Rego, both supplied as values rather
@@ -750,7 +765,10 @@ pub fn policy_activate_from_memory(
         Arc::new(BindingPolicyDispatcher::new()),
     )
     .map_err(|e| err(format!("{e}")))?;
-    Ok(External::new(PolicyHandle { policy }))
+    Ok(External::new(PolicyHandle {
+        policy,
+        agent_id: None,
+    }))
 }
 
 /// Activate the manifest at `manifest_path` against host-supplied
@@ -764,8 +782,10 @@ pub fn policy_activate_with_hooks(
     manifest_path: Utf16String,
     annotator_dispatcher: Option<FunctionRef<FnArgs<(String, String, String)>, Unknown<'static>>>,
     policy_dispatcher: Option<FunctionRef<FnArgs<(String,)>, Unknown<'static>>>,
+    agent_id: Option<Utf16String>,
 ) -> napi::Result<External<PolicyHandle>> {
     let manifest_path = decode("manifest_path", &manifest_path)?;
+    let agent_id = parse_agent_id(agent_id)?;
     let manifest = Manifest::from_path(&manifest_path).map_err(|e| err(format!("{e}")))?;
     let annotations = build_annotator(&env, annotator_dispatcher)?;
     let policy = build_policy(&env, policy_dispatcher)?;
@@ -774,7 +794,10 @@ pub fn policy_activate_with_hooks(
     let _scope = EnvScope::enter(&env);
     let handle = ActivatedPolicy::activate_with(manifest, annotations, policy)
         .map_err(|e| err(format!("{e}")))?;
-    Ok(External::new(PolicyHandle { policy: handle }))
+    Ok(External::new(PolicyHandle {
+        policy: handle,
+        agent_id,
+    }))
 }
 
 /// Activate a manifest and its Rego from memory against host-supplied
@@ -787,9 +810,11 @@ pub fn policy_activate_from_memory_with_hooks(
     bundles_json: Utf16String,
     annotator_dispatcher: Option<FunctionRef<FnArgs<(String, String, String)>, Unknown<'static>>>,
     policy_dispatcher: Option<FunctionRef<FnArgs<(String,)>, Unknown<'static>>>,
+    agent_id: Option<Utf16String>,
 ) -> napi::Result<External<PolicyHandle>> {
     let manifest_yaml = decode("manifest_yaml", &manifest_yaml)?;
     let bundles_json = decode("bundles_json", &bundles_json)?;
+    let agent_id = parse_agent_id(agent_id)?;
     let bundles: BTreeMap<String, InMemoryRegoBundle> = serde_json::from_str(&bundles_json)
         .map_err(|e| err(format!("bundles_json does not parse: {e}")))?;
     let annotations = build_annotator(&env, annotator_dispatcher)?;
@@ -798,20 +823,23 @@ pub fn policy_activate_from_memory_with_hooks(
     let handle =
         ActivatedPolicy::activate_from_memory_with(&manifest_yaml, bundles, annotations, policy)
             .map_err(|e| err(format!("{e}")))?;
-    Ok(External::new(PolicyHandle { policy: handle }))
+    Ok(External::new(PolicyHandle {
+        policy: handle,
+        agent_id,
+    }))
 }
 
-/// Evaluate one intervention point against an activated policy and
-/// return the verdict as wire JSON.
+/// Evaluate one Agent Hooks 0.8 intervention point against an activated
+/// policy and return the schema-validated `{ "verdict": ... }` response
+/// as wire JSON.
 ///
-/// `point` is an agent-hooks intervention point name, such as `input`
-/// or `pre_tool_call`. `context_json` is the agent context object
-/// (AGENT-HOOKS-0.1 §4).
+/// `point` is an Agent Hooks 0.8 intervention point name, such as
+/// `input` or `pre_tool_call`. `context_json` is the 0.8 request object.
 ///
 /// A policy that does not bind `point` is not thrown at: it fails
 /// closed with a `runtime_error:*` deny, exactly as every other
-/// evaluation failure does. An unknown point name is a boundary problem
-/// and throws.
+/// evaluation failure does. An unknown point name or malformed JSON is a
+/// boundary problem and throws.
 #[napi]
 pub fn policy_evaluate(
     env: Env,
@@ -820,13 +848,24 @@ pub fn policy_evaluate(
     context_json: Utf16String,
 ) -> napi::Result<String> {
     let point_raw = decode("point", &point)?;
-    let point: InterceptionPoint = point_raw
-        .parse()
-        .map_err(|_| err(format!("unknown intervention point '{point_raw}'")))?;
-    let snapshot = context_snapshot(&context_json)?;
+    let raw = decode("context_json", &context_json)?;
+    let prepared =
+        wire::parse_hook_request(&raw, Some(&point_raw)).map_err(|e| err(e.to_string()))?;
     let _scope = EnvScope::enter(&env);
-    let verdict = handle.policy.evaluate(point, snapshot).verdict;
-    serde_json::to_string(&verdict).map_err(|e| err(format!("verdict serialization failed: {e}")))
+    wire::evaluate_hook_request(
+        prepared,
+        HookIdentity::StripAndInject(handle.agent_id.as_deref()),
+        MissingPointBehavior::BoundaryError,
+        PointMismatchBehavior::FailClosedDeny,
+        |v08_point, snapshot| {
+            let parsed: InterceptionPoint = v08_point
+                .as_str()
+                .parse()
+                .expect("Agent Hooks 0.8 point matches InterceptionPoint");
+            handle.policy.evaluate(parsed, snapshot)
+        },
+    )
+    .map_err(|e| err(e.to_string()))
 }
 
 /// The intervention points this policy version binds, in manifest
@@ -1193,10 +1232,10 @@ pub fn stream_session_record_outcome(
         .map_err(stream_err)
 }
 
-/// Record an ACS verdict against the span `[start, end)` of
-/// `source_type`, mapping its decision onto an outcome. A host feeds
-/// the JSON returned by `policyEvaluate` straight back without
-/// translating it.
+/// Validate and record an Agent Hooks 0.8 verdict object against the
+/// span `[start, end)` of `source_type`. Passing null/undefined or a
+/// malformed verdict settles the session closed with
+/// `host_error:verdict_invalid` and throws.
 #[napi]
 pub fn stream_session_record_verdict(
     handle: &External<StreamHandle>,
@@ -1204,18 +1243,16 @@ pub fn stream_session_record_verdict(
     source_type: Utf16String,
     start: u32,
     end: u32,
-    verdict_json: Utf16String,
+    verdict_json: Option<Utf16String>,
 ) -> napi::Result<()> {
     let task = decode("task", &task)?;
     let source_raw = decode("source_type", &source_type)?;
     let source = parse_source_wire(&source_raw)?;
-    let raw = decode("verdict_json", &verdict_json)?;
-    let verdict: Verdict =
-        serde_json::from_str(&raw).map_err(|e| err(format!("verdict_json does not parse: {e}")))?;
     let span = StreamSpan::new(source, start, end).map_err(stream_err)?;
+    let raw = verdict_json.and_then(|value| decode("verdict_json", &value).ok());
     let mut session = lock(handle)?;
     session
-        .record_verdict(&task, &span, &verdict)
+        .record_verdict_v08(&task, &span, raw.as_deref())
         .map_err(stream_err)
 }
 

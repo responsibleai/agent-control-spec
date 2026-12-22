@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version = "1.89"
-description = "Agent Control Specification: a stateless policy decision runtime implementing the agent-hooks interceptor contract"
+description = "Agent Control Specification: a stateless policy decision runtime for Agent Hooks 0.8 hosts"
 readme = "../README.md"
 keywords = ["agents", "policy", "security", "runtime"]
 categories = ["config"]
@@ -68,7 +68,6 @@ tokio = ["dep:tokio", "agent-hooks-sdk/tokio-timeout"]
 
 [dependencies]
 agent-hooks-sdk = { version = "=0.8.0-beta.1", features = ["v08"] }
-async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 regex = "1"
@@ -87,8 +86,14 @@ tokio = { version = "1", features = ["rt", "sync"], optional = true }
 
 [dev-dependencies]
 serde-saphyr = { version = "2.0", default-features = false, features = ["serialize", "deserialize"] }
-agent-hooks-sdk = { version = "=0.8.0-beta.1", features = ["ctk"] }
-tokio = { version = "1", features = ["macros", "rt"] }
+# The repo-local Agent Hooks 0.8 conformance harness
+# (engine/tests/agent_hooks_conformance) drives the SDK emitter with its
+# own timer and scripted resolvers; `test-util` pauses the Tokio clock so
+# scripted hangs resolve without wall-clock waits.
+agent-hooks-sdk = { version = "=0.8.0-beta.1", features = ["v08", "tokio-timeout"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }
+# The 0.8 conformance harness implements the SDK's async approval-resolver trait.
+async-trait = "0.1"
 jsonschema = { version = "0.47", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 

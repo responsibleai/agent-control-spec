@@ -164,13 +164,8 @@ def test_native_checkout_has_no_optional_polling_feature() -> None:
     project = _table(config["project"])
     assert "optional-dependencies" not in project
     pins = ROOT.joinpath("sdk/python/requirements-dev.in").read_text("utf-8")
-    expected = [
-        line.strip()
-        for line in pins.splitlines()
-        if line.strip().startswith("agent-hooks-sdk==")
-    ]
-    assert expected, "requirements-dev.in must pin agent-hooks-sdk"
-    assert project["dependencies"] == expected
+    assert "agent-hooks-sdk" not in pins
+    assert project["dependencies"] == []
     assert not list(
         ROOT.joinpath("sdk/python/agent_control_spec").glob("remote_policy*.py")
     )
@@ -178,7 +173,7 @@ def test_native_checkout_has_no_optional_polling_feature() -> None:
 
 def test_installed_native_metadata_has_no_remote_or_cloud_dependency() -> None:
     core = distribution("agent-control-spec")
-    assert _dependency_names(core.requires or ()) == {"agent-hooks-sdk"}
+    assert _dependency_names(core.requires or ()) == set()
     assert not REMOTE_DEPENDENCIES & _dependency_names(core.requires or ())
     assert not core.metadata.get_all("Provides-Extra")
     assert core.files is not None
@@ -227,9 +222,7 @@ def test_native_wheel_has_no_polling_modules_or_dependencies() -> None:
         assert len(metadata_names) == 1
         metadata = Parser().parsestr(wheel.read(metadata_names[0]).decode("utf-8"))
         assert metadata["Name"] == "agent-control-spec"
-        assert _dependency_names(metadata.get_all("Requires-Dist", [])) == {
-            "agent-hooks-sdk"
-        }
+        assert _dependency_names(metadata.get_all("Requires-Dist", [])) == set()
         assert not REMOTE_DEPENDENCIES & _dependency_names(
             metadata.get_all("Requires-Dist", [])
         )

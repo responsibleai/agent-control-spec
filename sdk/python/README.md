@@ -30,28 +30,27 @@ and an inert operation. For the composition logic, see
 
 The Python snippets below build on one another. Run them in the same
 interpreter from the repository root; the async example is independent.
-First, register one policy:
+First, construct an Agent Hooks 0.8 interceptor for one policy:
 
 ```python
-from agent_hooks import InterceptionEmitter, EnforcementMode
 from agent_control_spec import AcsInterceptor
 
-emitter = InterceptionEmitter(mode=EnforcementMode.ENFORCE)
-emitter.register(AcsInterceptor("examples/python_composition/limits.yaml"), "limits")
+limits = AcsInterceptor("examples/python_composition/limits.yaml", name="limits")
 ```
 
 The manifest binds policies (Rego and Cedar through their built-in
 evaluators, or `test` doubles) to interception points; the
-runtime evaluates each context and returns an agent-hooks verdict.
+runtime evaluates each Agent Hooks 0.8 request and returns a
+schema-validated `HookVerdict`.
 Evaluation failures normalize into fail-closed `deny` verdicts with
 `runtime_error:*` reasons. Construction raises on loading errors, and
-`intercept()` raises if the context cannot be serialized. An unknown or
-missing point name in that context returns a fail-closed deny.
+`intercept()` raises if the request cannot be serialized. An unknown or
+missing point name in that request returns a fail-closed deny.
 Do not catch failures and return an allow.
 
 `AcsInterceptor` is synchronous. Releasing the GIL lets other threads
-run, but does not yield the calling event loop. Agent Hooks can enforce
-its interceptor timeout only on an awaitable return.
+run, but does not yield the calling event loop. Async hosts should use
+`AsyncAcsInterceptor` so timeouts can preempt waiting.
 
 ## Async hosts and partial-policy scope
 
@@ -61,30 +60,39 @@ reuse the adapter across requests, and close it before shutting down
 that loop.
 
 ```python
-from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
-from agent_hooks import AgentContextBuilder, InterceptionEmitter
+from agent_control_spec import (
+    AGENT_HOOKS_SPEC,
+    ActivatedPolicy,
+    AsyncAcsInterceptor,
+    Decision,
+)
 
 async_policy = ActivatedPolicy.activate("examples/python_composition/limits.yaml")
 
 
 async def serve():
     async with AsyncAcsInterceptor(async_policy, max_concurrency=8) as control:
-        emitter = InterceptionEmitter(timeout=1.0).register(control, control.name)
-        context = AgentContextBuilder(
-            agent_id="example", framework="example", session_id="session-1"
-        )
-        outcome = await emitter.emit(
-            context.pre_tool_call(
-                call_id="call-1",
-                name="issue_refund",
-                args={"order_id": "A-1001", "amount": 150},
-            )
-        )
-        return outcome.target  # the operation must consume the enforced target
+        request = {
+            "spec": AGENT_HOOKS_SPEC,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "interception_point": "pre_tool_call",
+            "tool_call": {
+                "id": "call-1",
+                "name": "issue_refund",
+                "args": {"order_id": "A-1001", "amount": 150},
+            },
+        }
+        verdict = await control.intercept(request)
+        if verdict.decision is Decision.TRANSFORM and verdict.transform is not None:
+            return verdict.to_wire()["transform"]["args"]
+        if verdict.decision is Decision.ALLOW:
+            return request["tool_call"]["args"]
+        raise RuntimeError(f"blocked: {verdict.reason}")
 ```
 
-This isolated tool-call example returns an amount capped to 100. It is
-not a complete lifecycle host: a strict control must also bind any other
+This isolated tool-call example returns an amount capped to 100 (using
+`verdict.to_wire()["transform"]["args"]` to deep-thaw read-only nested mappings).
+It is not a complete lifecycle host: a strict control must also bind any other
 points that host emits, or the host must explicitly configure its scope.
 
 The default is `Scope.STRICT`: evaluate every point, including unbound
@@ -97,9 +105,8 @@ and turns them into allows. Invalid point names remain boundary errors;
 bound-point runtime failures remain denials. Keep emitting every host
 lifecycle point so other registered controls still run. A scoped allow
 is only this control's verdict, not a global exemption.
-It carries `acs_point_unbound` in the record's per-interceptor
-`verdicts[].reason`, so readers can distinguish a bypass from an
-ordinary bare allow. The combined verdict may discard an allow reason.
+It carries `acs_point_unbound` in `verdict.reason`, so hosts can
+distinguish a bypass from an ordinary bare allow.
 
 ### Admission, cancellation, and shutdown
 
@@ -113,12 +120,13 @@ The adapter does not put overflow evaluations into the executor queue.
 | Waiter count reaches `max_pending` (default 64) | Immediate deny, `runtime_error:acs_async_capacity_exceeded`. |
 
 Import `Saturation` from `agent_control_spec`; the equivalent strings
-`"reject"` and `"wait"` are also accepted. The five-second admission
-default matches the emitter's default interceptor budget. These are
-independent settings, not automatic deadline sharing. A shorter emitter
-timeout still caps the combined wait and evaluation; standalone calls
-retain a finite admission limit. Set a shorter admission timeout when
-earlier rejection is preferable.
+`"reject"` and `"wait"` are also accepted. `admission_timeout` bounds only
+how long a queued call waits for a worker slot; it does not cap the native
+evaluation itself. Enforce an end-to-end host deadline around
+`await control.intercept(...)` (for example with `asyncio.wait_for(..., timeout=...)`,
+denying fail-closed on `TimeoutError`) when you want one budget across wait
+and evaluation. Set a shorter admission timeout when earlier rejection is
+preferable.
 
 Admission uses elapsed time, including event-loop delays, through
 submission of a queued call. A busy loop can consume the budget even
@@ -151,11 +159,18 @@ processes its timeout or admission removes it. During that interval a
 new call can receive `runtime_error:acs_async_capacity_exceeded` even
 though an older waiter's deadline has passed. Expired work never starts.
 
-The emitter timeout covers admission **and** the awaited evaluation.
-Its expiry yields `host_error:interceptor_timeout`. Caller cancellation
+A host deadline around `await control.intercept(...)` covers admission
+**and** the awaited evaluation; treat expiry as a fail-closed denial
+(for example `host_error:interceptor_timeout`). Caller cancellation
 propagates as cancellation. Neither cancels a running native call:
 capacity stays occupied until that call actually returns. A timed-out
 call's eventual verdict cannot authorize the abandoned action.
+
+For multi-agent remote policies, pass the trusted host `agent_id` to
+`await control.intercept(request, agent_id=...)` (or pin it once on
+`ActivatedPolicy.activate(..., agent_id=...)` / `AsyncAcsInterceptor(..., agent_id=...)`);
+untrusted request-supplied `agent` / `envelope.agent` fields are stripped
+before policy evaluation and routing.
 
 Use `async with` or `await control.aclose()`. Closing wakes queued
 waiters and rejects new calls with `runtime_error:acs_async_closed`, drains active
@@ -165,10 +180,8 @@ loop. An operation that never returns can prevent draining and interpreter
 exit indefinitely: the interpreter joins the executor's worker threads.
 Even `shutdown(wait=False)` cannot forcibly stop a running native callback.
 Do not create a replacement adapter per timeout: that would defeat the
-capacity bound. An adapter belongs to one event loop. A direct cross-loop
-call raises `AsyncAcsLoopMismatchError` (a `RuntimeError` subclass);
-through the emitter it produces a recorded `host_error:interceptor_failed`
-denial with that exception type as its message.
+capacity bound. An adapter belongs to one event loop. A cross-loop
+call raises `AsyncAcsLoopMismatchError` (a `RuntimeError` subclass).
 Prefer closing the adapter before the owning loop. If that loop has
 already closed, call `control.close()` synchronously, or await
 `control.aclose()` from a replacement loop. Both reject further work,
@@ -187,28 +200,28 @@ policy, and telemetry callbacks must be thread-safe. Unexpected worker
 exceptions are propagated to the awaiter and logged by exception type
 only, including after timeout; payloads and exception messages are not
 logged by the adapter. Context serialization happens before submission;
-serialization errors reach the caller/emitter without occupying a worker.
+serialization errors reach the caller without occupying a worker.
 
 Adapter denials and scope bypasses never enter the engine, so they
-produce Agent Hooks records but no engine telemetry events. An abandoned
+return a `HookVerdict` directly without emitting engine telemetry events. An abandoned
 call can later emit an engine decision of `allow` even though the host
 already denied it on timeout or cancellation. That event describes the
 evaluation, not what the host enforced.
 
 A sink may receive one session's decision events out of lifecycle order.
-Engine telemetry has no session/sequence fields; use the Agent Hooks
-record trail and its sequence numbers to reconstruct order and determine
+Engine telemetry has no session/sequence fields; use the host's own
+ordered audit trail to reconstruct lifecycle order and determine
 what the host enforced.
 
 ### Operation deadlines
 
-The emitter timeout bounds the caller's wait, not downstream execution.
-Configure finite deadlines before activation:
+A host-side `asyncio.wait_for` timeout bounds the caller's wait, not downstream
+execution. Configure finite deadlines before activation:
 
 - Bundled HTTP annotators accept a positive `timeout_ms` in their
   declaration, for example `timeout_ms: 1000`. A local HTTP regression
   checks that this returns `runtime_error:annotation_timeout` even with
-  the emitter timeout disabled.
+  no outer caller timeout.
 - Custom dispatchers own connect/read/overall deadlines and retry
   budgets. A thread wrapper cannot impose hard termination on them.
 - The bundled Rego runner reads `ACS_OPA_TIMEOUT_MS` at initialization
@@ -238,31 +251,30 @@ on its first decision instead.
 
 ```python
 from pathlib import Path
-from agent_control_spec import ActivatedPolicy
-from agent_hooks import AgentContextBuilder
+from agent_control_spec import AGENT_HOOKS_SPEC, ActivatedPolicy
 
 manifest_path = Path("examples/python_composition/limits.yaml")
 policy = ActivatedPolicy(str(manifest_path))  # once per policy version
-builder = AgentContextBuilder(
-    agent_id="refund-assistant", framework="example", session_id="evaluation"
-)
 for amount in (40, 150):
-    context = builder.pre_tool_call(
-        call_id=f"refund-{amount}",
-        name="issue_refund",
-        args={"order_id": "A-1001", "amount": amount},
-    )
+    context = {
+        "spec": AGENT_HOOKS_SPEC,
+        "timestamp": "2026-01-01T00:00:00Z",
+        "interception_point": "pre_tool_call",
+        "tool_call": {
+            "id": f"refund-{amount}",
+            "name": "issue_refund",
+            "args": {"order_id": "A-1001", "amount": amount},
+        },
+    }
     verdict = policy.evaluate("pre_tool_call", context)
     print(verdict.to_wire())
 ```
 
-This returns `allow` for 40 and a `transform` setting `$target.amount`
-to 100 for 150. Evaluation alone neither changes the context nor runs
-the operation. The host must prevent denied calls and apply permitted
-transforms. An Agent Hooks emitter applies them and returns
-`outcome.target`; the operation must use that value. `emit()` raises
-`InterceptionBlocked` on denial. The complete example handles both paths.
-In `EVALUATE_ONLY` mode, denies and transforms are recorded but not enforced.
+This returns `allow` for 40 and an Agent Hooks 0.8 whole-member `transform`
+(`{"args": {"order_id": "A-1001", "amount": 100}}`) for 150. Evaluation
+alone neither changes the context nor runs the operation. The host must
+prevent denied calls and apply permitted transforms so the operation uses
+the replaced member.
 
 `warn` policy output becomes an allow carrying warnings; `escalate`
 becomes a deny carrying an `approval` block. Without a resolver, an
@@ -277,9 +289,8 @@ serialize) raise. A known unbound point returns
 `runtime_error:intervention_point_unknown`. Read
 `policy.intervention_points` or `policy.governs(point)` to inspect an
 activation's scope. These methods belong to `ActivatedPolicy`, not
-`AcsInterceptor`. When registering interceptors, either bind every point
-the emitter receives or use a dedicated emitter for each point, containing
-the controls that bind it.
+`AcsInterceptor`. When wiring controls in a host, either bind every point
+the host dispatches or configure `Scope.BOUND_POINTS_ONLY` on partial controls.
 
 The constructor, `activate`, and `from_memory` all accept
 `annotator_dispatcher`, `policy_dispatcher`, `telemetry_sink`,
@@ -293,7 +304,7 @@ The `AcsInterceptor` constructor applies the same limits while loading
 its manifest.
 
 `evaluate()` and `AcsInterceptor.intercept()` are synchronous. GIL
-release is not an asyncio yield, and the emitter's timeout cannot
+release is not an asyncio yield, and an outer caller timeout cannot
 preempt an inline synchronous call. Async services should use
 `AsyncAcsInterceptor` as described above and drain outstanding work at
 shutdown; cancelling the await does not stop the worker.
@@ -411,16 +422,16 @@ Repeated `aclose()` calls reuse cleanup and replay recorded failures, including
 startup failures, rather than silently treating them as success.
 
 The existing optional `RemotePolicyClient.open(path)` remains supported and
-returns full `Verdict` objects for advanced integrations. Hosts using
+returns full `HookVerdict` objects for advanced integrations. Hosts using
 the lower-level poller must supply those checks themselves. Keep the client
-or interceptor open for the application's lifetime. A later emitter/application
+or interceptor open for the application's lifetime. A later application
 await is not covered by the interceptor's final fence: re-evaluate if execution
-is deferred or another interceptor awaits afterwards.
+is deferred or another control awaits afterwards.
 Existing local constructors and interceptors are unchanged. For a local manifest,
 `ActivatedPolicy.activate(path)` is the native constructor: it runs first and
 raises the same native `ValueError`s. `remote_policy` YAML is recognized only
 after native loading fails and the file is regular remote configuration.
-Managed integration requires capability 1 in both packages; mixed older versions
+Managed integration requires capability 2 in both packages; mixed older versions
 fail explicitly for managed use while supported low-level optional imports stay
 usable. See the optional package's README for the version relationship.
 See the [contract and runnable remote-polling example](https://github.com/responsibleai/agent-control-spec/blob/main/examples/remote_policy/README.md)

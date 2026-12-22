@@ -239,7 +239,7 @@ impl ActivatedPolicy {
         self.points.contains(&point)
     }
 
-    /// Registers this policy on an Agent Hooks 0.8 emitter builder.
+    /// Registers this policy as `acs` on an Agent Hooks 0.8 emitter builder.
     ///
     /// The binding shares the activation and evaluates at every point.
     /// Points absent from the manifest deny, so use [`Self::governs`] if
@@ -265,14 +265,22 @@ impl ActivatedPolicy {
         builder: agent_hooks::v08::HookEmitterBuilder,
         agent_id: Option<&str>,
     ) -> Result<agent_hooks::v08::HookEmitterBuilder, RuntimeError> {
-        crate::interceptor::register_hooks(self.clone(), builder, agent_id)
+        self.register_named_hooks(builder, agent_id, "acs")
     }
 
-    /// This policy version as a legacy Agent Hooks 0.1 [`agent_hooks::Interceptor`].
-    /// The interceptor shares the activation, without loading or compiling
-    /// the policy again. New hosts should use [`Self::register_hooks`].
-    pub fn interceptor(&self) -> crate::AcsInterceptor {
-        crate::AcsInterceptor::from_activated(self.clone())
+    /// Registers this policy with a host-chosen, payload-free audit label.
+    ///
+    /// The emitter records `name` in `verdicts[].name`. Use distinct labels
+    /// when composing policies. The emitter builder rejects labels that are
+    /// empty or longer than 128 UTF-8 bytes when built. Evaluation and
+    /// deadline handling are the same as for [`Self::register_hooks`].
+    pub fn register_named_hooks(
+        &self,
+        builder: agent_hooks::v08::HookEmitterBuilder,
+        agent_id: Option<&str>,
+        name: &str,
+    ) -> Result<agent_hooks::v08::HookEmitterBuilder, RuntimeError> {
+        crate::interceptor::register_hooks(self.clone(), builder, agent_id, name)
     }
 
     /// The runtime this policy version evaluates through, for a host
@@ -280,14 +288,6 @@ impl ActivatedPolicy {
     /// whole-context [`Runtime::evaluate`] rather than a named point.
     pub fn runtime(&self) -> &Runtime {
         &self.runtime
-    }
-
-    /// The runtime as an owned handle, for the interceptor's worker
-    /// path: the worker outlives the call that started it, so it needs
-    /// its own reference. Clones the `Arc`, never the manifest.
-    #[cfg(feature = "tokio")]
-    pub(crate) fn shared_runtime(&self) -> Arc<Runtime> {
-        Arc::clone(&self.runtime)
     }
 
     /// The manifest this version activated, for a host that reports or

@@ -11,7 +11,6 @@ from agent_control_spec import (
     ActivatedPolicy,
     AsyncAcsInterceptor,
 )
-from agent_hooks import AgentContextBuilder, InterceptionEmitter
 
 from ._async_helpers import (
     BUNDLES,
@@ -22,6 +21,7 @@ from ._async_helpers import (
 from ._async_helpers import (
     MANIFEST as ANNOTATOR_MANIFEST,
 )
+from ._v08_helpers import v08_input
 
 MANIFEST = """
 agent_control_specification_version: "0.4.0-alpha.1"
@@ -57,9 +57,7 @@ def activate(request, tmp_path):
 
 
 def context():
-    return AgentContextBuilder(agent_id="a", framework="test", session_id="s").input(
-        content="hello"
-    )
+    return v08_input("hello")
 
 
 @pytest.mark.parametrize("level", ["off", "external", "full"])
@@ -83,11 +81,9 @@ def test_limits_and_telemetry_survive_async_emitter(activate):
 
     async def run():
         async with AsyncAcsInterceptor(policy) as adapter:
-            record = (
-                await InterceptionEmitter().register(adapter).emit_unchecked(context())
-            )
-            assert record.verdict.reason == "runtime_error:resource_limit_exceeded"
-            assert record.verdict.decision.value == "deny"
+            verdict = await adapter.intercept(context())
+            assert verdict.reason == "runtime_error:resource_limit_exceeded"
+            assert verdict.decision.value == "deny"
 
     asyncio.run(run())
     assert any(
@@ -204,18 +200,16 @@ def test_adapter_records_and_late_engine_telemetry_describe_different_outcomes()
             telemetry_sink=events.append,
         )
         async with AsyncAcsInterceptor(policy, max_concurrency=1) as adapter:
-            emitter = InterceptionEmitter(timeout=0.1).register(adapter)
-            task = asyncio.create_task(emitter.emit_unchecked(context()))
+            task = asyncio.create_task(
+                asyncio.wait_for(adapter.intercept(context()), timeout=0.1)
+            )
             try:
                 await entered(gate)
-                rejected = await emitter.emit_unchecked(context())
-                assert (
-                    rejected.verdict.reason
-                    == "runtime_error:acs_async_capacity_exceeded"
-                )
+                rejected = await adapter.intercept(context())
+                assert rejected.reason == "runtime_error:acs_async_capacity_exceeded"
                 assert events == []
-                timed_out = await task
-                assert timed_out.verdict.reason == "host_error:interceptor_timeout"
+                with pytest.raises(TimeoutError):
+                    await task
                 assert events == []
             finally:
                 gate.release_all()
@@ -223,6 +217,5 @@ def test_adapter_records_and_late_engine_telemetry_describe_different_outcomes()
             decisions = [e for e in events if e["event_type"] == "decision"]
             assert len(decisions) == 1
             assert decisions[0]["decision"] == "allow"
-            assert timed_out.verdict.decision.value == "deny"
 
     asyncio.run(run())

@@ -1,14 +1,14 @@
 # Copyright (c) Microsoft. All rights reserved.
 
 """Agent Control Specification: a policy decision runtime behind the
-agent-hooks interceptor contract.
+Agent Hooks 0.8 interceptor contract.
 
 The runtime evaluates the policy bound in a manifest against each
-:class:`agent_hooks` context and returns a verdict. Evaluation failures
-never raise into the host: the runtime normalizes them into fail-closed
-``deny`` verdicts with ``runtime_error:*`` reasons (the engine's own
-reason namespace; the ``host_error:*`` namespace stays reserved for
-hosts, per AGENT-HOOKS-0.1 §5/§11).
+Agent Hooks 0.8 request and returns a schema-validated
+:class:`HookVerdict`. Evaluation failures never raise into the host:
+the runtime normalizes them into fail-closed ``deny`` verdicts with
+``runtime_error:*`` reasons (the engine's own reason namespace; the
+``host_error:*`` namespace stays reserved for hosts).
 
 Async hosts use :class:`AsyncAcsInterceptor`. :class:`Scope` selects
 which intervention points this control evaluates; :class:`Saturation`
@@ -24,8 +24,6 @@ from importlib.metadata import version as _distribution_version
 from types import MappingProxyType as _MappingProxyType
 from typing import Any, Self
 
-from agent_hooks import Verdict
-
 from agent_control_spec import _native
 from agent_control_spec._evaluation import evaluate_wire as _evaluate_wire
 from agent_control_spec.async_interceptor import (
@@ -34,8 +32,21 @@ from agent_control_spec.async_interceptor import (
     Saturation,
     Scope,
 )
+from agent_control_spec.hooks import (
+    AGENT_HOOKS_SPEC,
+    Decision,
+    HookResponse,
+    HookVerdict,
+    InterceptionPoint,
+    Warning,
+    _validate_extensions,  # pyright: ignore[reportPrivateUsage]
+)
+from agent_control_spec.hooks import (
+    validate_agent_id as _validate_agent_id,
+)
 from agent_control_spec.loading import (
     MANAGED_ACTIVATION_API_VERSION,
+    AgentScopedAsyncPolicyEvaluator,
     AsyncPolicyEvaluator,
     ManagedActivation,
     ManagedPolicyUsageError,
@@ -46,15 +57,21 @@ from agent_control_spec.loading import (
 )
 
 __all__ = [
+    "AGENT_HOOKS_SPEC",
     "DEFAULT_LIMITS",
     "MANAGED_ACTIVATION_API_VERSION",
     "PERF_TELEMETRY_LEVELS",
     "AcsInterceptor",
     "ActivatedPolicy",
+    "AgentScopedAsyncPolicyEvaluator",
     "ArtifactDiagnostic",
     "AsyncAcsInterceptor",
     "AsyncAcsLoopMismatchError",
     "AsyncPolicyEvaluator",
+    "Decision",
+    "HookResponse",
+    "HookVerdict",
+    "InterceptionPoint",
     "ManagedPolicyUsageError",
     "ManifestInvalidError",
     "PolicyEvaluation",
@@ -66,6 +83,7 @@ __all__ = [
     "StreamSession",
     "TelemetryEvent",
     "ValidationDiagnostic",
+    "Warning",
     "__version__",
     "merge_manifests",
     "parse_manifest",
@@ -192,10 +210,10 @@ def _normalize_perf_telemetry(value: str | None) -> str:
 
 
 class AcsInterceptor:
-    """agent-hooks interceptor over the Agent Control Specification runtime.
+    """Synchronous Agent Hooks 0.8 interceptor over the ACS runtime.
 
-    Register an instance with any agent-hooks host emitter. The manifest
-    is loaded once at construction.
+    The manifest is loaded once at construction. Call :meth:`intercept`
+    with an Agent Hooks 0.8 request mapping to receive a :class:`HookVerdict`.
 
     This is synchronous: GIL release does not yield the calling event
     loop. Async hosts should use :class:`AsyncAcsInterceptor` instead.
@@ -254,8 +272,10 @@ class AcsInterceptor:
         telemetry_sink: object | Callable[[TelemetryEvent], None] | None = None,
         perf_telemetry: str = "off",
         limits: Mapping[str, int] | None = None,
+        agent_id: str | None = None,
     ) -> None:
         perf = _normalize_perf_telemetry(perf_telemetry)
+        trusted_agent_id = _validate_agent_id(agent_id)
         self._handle = _native.interceptor_new(
             manifest_path,
             annotator_dispatcher,
@@ -263,6 +283,7 @@ class AcsInterceptor:
             telemetry_sink,
             perf,
             limits,
+            trusted_agent_id,
         )
         self._name = name
 
@@ -276,9 +297,9 @@ class AcsInterceptor:
         """
         return self._name
 
-    def intercept(self, context: Mapping[str, Any]) -> Verdict:
+    def intercept(self, context: Mapping[str, Any]) -> HookVerdict:
         wire = _native.intercept(self._handle, json.dumps(context, allow_nan=False))
-        return Verdict.from_wire(json.loads(wire))
+        return HookVerdict.from_response_json(wire)
 
 
 class ActivatedPolicy:
@@ -315,9 +336,10 @@ class ActivatedPolicy:
     lifetime. Native constructor/from_memory behavior remains local and immutable.
     """
 
-    __slots__ = ("_handle", "_managed")
+    __slots__ = ("_agent_id", "_handle", "_managed")
     _handle: object | None
     _managed: ManagedActivation | None
+    _agent_id: str | None
 
     def __init__(
         self,
@@ -328,6 +350,7 @@ class ActivatedPolicy:
         telemetry_sink: object | Callable[[TelemetryEvent], None] | None = None,
         perf_telemetry: str = "off",
         limits: Mapping[str, int] | None = None,
+        agent_id: str | None = None,
     ) -> None:
         """Activate the manifest at ``manifest_path``.
 
@@ -342,7 +365,9 @@ class ActivatedPolicy:
         the deadline surfaces at the first decision instead. A policy that
         merely needs real input to produce a verdict activates fine.
         """
+        trusted_agent_id = _validate_agent_id(agent_id)
         self._managed = None
+        self._agent_id = trusted_agent_id
         self._handle = _native.policy_activate(
             manifest_path,
             annotator_dispatcher,
@@ -350,6 +375,7 @@ class ActivatedPolicy:
             telemetry_sink,
             _normalize_perf_telemetry(perf_telemetry),
             limits,
+            trusted_agent_id,
         )
 
     @classmethod
@@ -363,6 +389,7 @@ class ActivatedPolicy:
         perf_telemetry: str = "off",
         limits: Mapping[str, int] | None = None,
         remote_loader: RemotePolicyLoader | None = None,
+        agent_id: str | None = None,
     ) -> ActivatedPolicy:
         """Activate the manifest at ``manifest_path``.
 
@@ -374,6 +401,7 @@ class ActivatedPolicy:
         work occurs. ``remote_loader`` is trusted host injection, never
         executable YAML.
         """
+        trusted_agent_id = _validate_agent_id(agent_id)
         try:
             return cls(
                 manifest_path,
@@ -382,6 +410,7 @@ class ActivatedPolicy:
                 telemetry_sink=telemetry_sink,
                 perf_telemetry=perf_telemetry,
                 limits=limits,
+                agent_id=trusted_agent_id,
             )
         except ValueError as native_error:
             managed = prepare_managed(
@@ -402,6 +431,7 @@ class ActivatedPolicy:
         policy = cls.__new__(cls)
         policy._handle = None
         policy._managed = managed
+        policy._agent_id = trusted_agent_id
         return policy
 
     @classmethod
@@ -415,6 +445,7 @@ class ActivatedPolicy:
         telemetry_sink: object | Callable[[TelemetryEvent], None] | None = None,
         perf_telemetry: str = "off",
         limits: Mapping[str, int] | None = None,
+        agent_id: str | None = None,
     ) -> ActivatedPolicy:
         """Activate a manifest and its Rego supplied as values.
 
@@ -433,8 +464,10 @@ class ActivatedPolicy:
         one manifest can mix policy from a database with policy from a
         known location on disk.
         """
+        trusted_agent_id = _validate_agent_id(agent_id)
         policy = cls.__new__(cls)
         policy._managed = None
+        policy._agent_id = trusted_agent_id
         policy._handle = _native.policy_activate_from_memory(
             manifest_yaml,
             json.dumps(bundles, allow_nan=False),
@@ -443,13 +476,14 @@ class ActivatedPolicy:
             telemetry_sink,
             _normalize_perf_telemetry(perf_telemetry),
             limits,
+            trusted_agent_id,
         )
         return policy
 
-    def evaluate(self, point: str, context: Mapping[str, Any]) -> Verdict:
-        """Evaluate one intervention point. This is the hot path.
+    def evaluate(self, point: str, context: Mapping[str, Any]) -> HookVerdict:
+        """Evaluate one Agent Hooks 0.8 intervention point. This is the hot path.
 
-        ``point`` is an agent-hooks intervention point name, such as
+        ``point`` is an Agent Hooks 0.8 intervention point name, such as
         ``"input"`` or ``"pre_tool_call"``.
 
         Evaluation failures return a fail-closed ``deny`` verdict
@@ -718,28 +752,49 @@ class StreamSession:
         source_type: str,
         start: int,
         end: int,
-        verdict: Verdict | Mapping[str, Any],
+        verdict: HookVerdict | HookResponse | Mapping[str, Any],
     ) -> None:
-        """Map an agent-hooks verdict onto an outcome and record it.
+        """Validate and record an Agent Hooks 0.8 verdict for one span.
 
-        ``verdict`` may be a :class:`agent_hooks.Verdict` or the same
-        wire dict :meth:`agent_hooks.Verdict.to_wire` produces. A shape
-        the AGENT-HOOKS-0.1 section 5 contract does not admit fails the
-        stream closed with :class:`ValueError` before its decision is read.
+        ``verdict`` may be a :class:`HookVerdict`, a :class:`HookResponse`,
+        a 0.8 verdict wire mapping, or a 0.8 ``{"verdict": ...}`` response
+        envelope mapping. Hosts are responsible for correlating the
+        originating evaluation point, task, and span offsets to this call.
+        Any malformed, wrong-point, or unserializable verdict settles the
+        stream closed with ``host_error:verdict_invalid`` and raises
+        :class:`ValueError`.
         """
-        if isinstance(verdict, Verdict):
-            wire = verdict.to_wire()
+        raw_json: str | None = None
+        if isinstance(verdict, HookResponse):
+            verdict = verdict.verdict
+        if isinstance(verdict, HookVerdict):
+            try:
+                raw_json = verdict.to_wire_json()
+            except (TypeError, ValueError, RecursionError, RuntimeError):
+                raw_json = None
         elif isinstance(verdict, Mapping):
-            wire = verdict
+            try:
+                if "verdict" in verdict:
+                    _validate_extensions(verdict)
+                    inner = verdict["verdict"]
+                    if not isinstance(inner, Mapping):
+                        raise TypeError("hook response 'verdict' must be a JSON object")
+                    raw_json = json.dumps(inner, allow_nan=False)
+                else:
+                    raw_json = json.dumps(verdict, allow_nan=False)
+            except (TypeError, ValueError, RecursionError, RuntimeError):
+                raw_json = None
         else:
-            raise TypeError("verdict must be an agent_hooks.Verdict or a wire dict")
+            # Always enter native settlement so a malformed verdict never
+            # leaves the streaming session live.
+            raw_json = None
         _native.stream_record_verdict(
             self._handle,
             task,
             source_type,
             int(start),
             int(end),
-            json.dumps(wire, allow_nan=False),
+            raw_json,
         )
 
     def advance(self, track: str) -> int | None:

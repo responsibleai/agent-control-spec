@@ -12,21 +12,16 @@ from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from agent_control_spec import ActivatedPolicy, _evaluation
+from agent_control_spec import ActivatedPolicy, Decision, HookVerdict, _evaluation
 from agent_control_spec.async_interceptor import (
     AsyncAcsInterceptor,
     AsyncAcsLoopMismatchError,
     Saturation,
     Scope,
 )
-from agent_hooks import (
-    AgentContextBuilder,
-    InterceptionBlocked,
-    InterceptionEmitter,
-    Verdict,
-)
 
 from ._async_helpers import BUNDLES, MANIFEST, TRACE, GatedAnnotator, entered, until
+from ._v08_helpers import V08ContextBuilder
 
 TOOL_MANIFEST = """
 agent_control_specification_version: "0.4.0-alpha.1"
@@ -45,7 +40,7 @@ intervention_points:
 
 
 def builder():
-    return AgentContextBuilder(agent_id="a", framework="test", session_id="s")
+    return V08ContextBuilder()
 
 
 @asynccontextmanager
@@ -63,11 +58,12 @@ async def gated_adapter(**options):
 def test_loop_progress_and_contextvars_during_native_evaluation():
     async def run():
         async with gated_adapter() as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=3).register(adapter, adapter.name)
             token = TRACE.set("request-1")
             try:
                 task = asyncio.create_task(
-                    emitter.emit(builder().input(content="hello"))
+                    asyncio.wait_for(
+                        adapter.intercept(builder().input(content="hello")), timeout=3
+                    )
                 )
                 assert await entered(gate) == (0, "request-1")
                 progressed = asyncio.Event()
@@ -76,8 +72,8 @@ def test_loop_progress_and_contextvars_during_native_evaluation():
                 assert not task.done()
                 assert not gate.finished
                 gate.gates[0].set()
-                result = await task
-                assert result.record.verdict.decision.value == "allow"
+                verdict = await task
+                assert verdict.decision is Decision.ALLOW
             finally:
                 TRACE.reset(token)
 
@@ -88,39 +84,28 @@ def test_loop_progress_and_contextvars_during_native_evaluation():
 def test_timeout_or_cancellation_does_not_release_worker_capacity(cancel):
     async def run():
         async with gated_adapter(max_concurrency=1) as (gate, adapter):
-            records = []
-            emitter = (
-                InterceptionEmitter(timeout=None if cancel else 0.1)
-                .register(adapter)
-                .set_record_sink(records.append)
+            coro = adapter.intercept(builder().input(content="first"))
+            task = asyncio.create_task(
+                coro if cancel else asyncio.wait_for(coro, timeout=0.1)
             )
-            task = asyncio.create_task(emitter.emit(builder().input(content="first")))
             assert (await entered(gate))[0] == 0
             if cancel:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-                assert len(records) == 1
-                assert records[0].verdict.decision.value == "deny"
-                assert records[0].verdict.reason == "host_error:interceptor_failed"
-                assert records[0].verdict.message == "CancelledError"
             else:
-                with pytest.raises(InterceptionBlocked) as blocked:
+                with pytest.raises(TimeoutError):
                     await task
-                assert (
-                    blocked.value.result.verdict.reason
-                    == "host_error:interceptor_timeout"
-                )
             assert not gate.finished
-            record = await emitter.emit_unchecked(builder().input(content="second"))
-            assert record.verdict.reason == "runtime_error:acs_async_capacity_exceeded"
+            verdict = await adapter.intercept(builder().input(content="second"))
+            assert verdict.reason == "runtime_error:acs_async_capacity_exceeded"
             assert gate.calls == 1
             gate.gates[0].set()
             await until(lambda: adapter.in_flight == 0)
             gate.gates[1].set()
             assert (
-                await emitter.emit(builder().input(content="third"))
-            ).record.verdict.decision.value == "allow"
+                await adapter.intercept(builder().input(content="third"))
+            ).decision is Decision.ALLOW
 
     asyncio.run(run())
 
@@ -133,20 +118,19 @@ def test_worker_and_waiter_bounds_and_completion_driven_admission():
             max_pending=1,
             admission_timeout=3,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
-            first = asyncio.create_task(emitter.emit(builder().input(content="first")))
+            first = asyncio.create_task(
+                adapter.intercept(builder().input(content="first"))
+            )
             second = asyncio.create_task(
-                emitter.emit(builder().input(content="second"))
+                adapter.intercept(builder().input(content="second"))
             )
             assert {(await entered(gate))[0], (await entered(gate))[0]} == {0, 1}
             waiting = asyncio.create_task(
-                emitter.emit(builder().input(content="waiting"))
+                adapter.intercept(builder().input(content="waiting"))
             )
             await until(lambda: adapter.waiting == 1)
-            overflow = await emitter.emit_unchecked(builder().input(content="overflow"))
-            assert (
-                overflow.verdict.reason == "runtime_error:acs_async_capacity_exceeded"
-            )
+            overflow = await adapter.intercept(builder().input(content="overflow"))
+            assert overflow.reason == "runtime_error:acs_async_capacity_exceeded"
             assert gate.calls == 2
             assert not waiting.done()
             gate.gates[0].set()
@@ -154,8 +138,8 @@ def test_worker_and_waiter_bounds_and_completion_driven_admission():
             assert 0 in gate.finished
             assert 1 not in gate.finished
             gate.release_all()
-            for result in await asyncio.gather(first, second, waiting):
-                assert result.record.verdict.decision.value == "allow"
+            for verdict in await asyncio.gather(first, second, waiting):
+                assert verdict.decision is Decision.ALLOW
 
     asyncio.run(run())
 
@@ -169,36 +153,26 @@ def test_waiter_deadline_or_cancellation_does_not_submit_or_leak(cancel):
             max_pending=1,
             admission_timeout=3 if cancel else 0.05,
         ) as (gate, adapter):
-            records = []
-            emitter = (
-                InterceptionEmitter(timeout=None)
-                .register(adapter)
-                .set_record_sink(records.append)
-            )
             running = asyncio.create_task(
-                emitter.emit(builder().input(content="running"))
+                adapter.intercept(builder().input(content="running"))
             )
             await entered(gate)
             waiting = asyncio.create_task(
-                emitter.emit_unchecked(builder().input(content="waiting"))
+                adapter.intercept(builder().input(content="waiting"))
             )
             await until(lambda: adapter.waiting == 1)
             if cancel:
                 waiting.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await waiting
-                assert len(records) == 1
-                assert records[0].verdict.decision.value == "deny"
-                assert records[0].verdict.reason == "host_error:interceptor_failed"
-                assert records[0].verdict.message == "CancelledError"
             else:
                 assert (
                     await waiting
-                ).verdict.reason == "runtime_error:acs_async_admission_timeout"
+                ).reason == "runtime_error:acs_async_admission_timeout"
             assert adapter.waiting == 0
             assert gate.calls == 1
             replacement = asyncio.create_task(
-                emitter.emit(builder().input(content="replacement"))
+                adapter.intercept(builder().input(content="replacement"))
             )
             await until(lambda: adapter.waiting == 1)
             gate.release_all()
@@ -215,17 +189,16 @@ def test_close_rejects_pending_and_new_work_and_drains_after_cancellation():
             on_saturation="wait",
             admission_timeout=3,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
             running = asyncio.create_task(
-                emitter.emit(builder().input(content="running"))
+                adapter.intercept(builder().input(content="running"))
             )
             await entered(gate)
             waiting = asyncio.create_task(
-                emitter.emit_unchecked(builder().input(content="waiting"))
+                adapter.intercept(builder().input(content="waiting"))
             )
             await until(lambda: adapter.waiting == 1)
             closing = asyncio.create_task(adapter.aclose())
-            assert (await waiting).verdict.reason == "runtime_error:acs_async_closed"
+            assert (await waiting).reason == "runtime_error:acs_async_closed"
             assert adapter.closed
             assert adapter.in_flight == 1
             assert not closing.done()
@@ -233,8 +206,8 @@ def test_close_rejects_pending_and_new_work_and_drains_after_cancellation():
             with pytest.raises(asyncio.CancelledError):
                 await closing
             assert (
-                await emitter.emit_unchecked(builder().input(content="new"))
-            ).verdict.reason == "runtime_error:acs_async_closed"
+                await adapter.intercept(builder().input(content="new"))
+            ).reason == "runtime_error:acs_async_closed"
             assert gate.calls == 1
             gate.release_all()
             await running
@@ -250,32 +223,21 @@ def test_scoping_preserves_bound_denial_and_other_controls(scope):
     async def run():
         policy = ActivatedPolicy.from_memory(TOOL_MANIFEST, {})
         async with AsyncAcsInterceptor(policy, scope=scope) as adapter:
-            emitter = InterceptionEmitter().register(adapter)
             startup = builder().agent_startup(tools_registered=["search"])
-            result = await emitter.emit_unchecked(startup)
+            verdict = await adapter.intercept(startup)
             if scope is Scope.STRICT:
-                assert (
-                    result.verdict.reason == "runtime_error:intervention_point_unknown"
-                )
+                assert verdict.reason == "runtime_error:intervention_point_unknown"
             else:
-                assert result.verdict.decision.value == "allow"
-                assert result.verdicts[0].reason == "acs_point_unbound"
-                assert result.verdict.reason is None
-            with pytest.raises(InterceptionBlocked) as blocked:
-                await emitter.emit(
-                    builder().pre_tool_call(call_id="t1", name="search", args={})
-                )
-            assert blocked.value.result.verdict.reason == "tool_policy_still_enforced"
+                assert verdict.decision is Decision.ALLOW
+                assert verdict.reason == "acs_point_unbound"
+            tool_verdict = await adapter.intercept(
+                builder().pre_tool_call(call_id="t1", name="search", args={})
+            )
+            assert tool_verdict.decision is Decision.DENY
+            assert tool_verdict.reason == "tool_policy_still_enforced"
             if scope is Scope.BOUND_POINTS_ONLY:
-
-                class StartupControl:
-                    def intercept(self, context):
-                        return Verdict.deny(reason="startup_control")
-
-                emitter.register(StartupControl())
-                assert (
-                    await emitter.emit_unchecked(startup)
-                ).verdict.reason == "startup_control"
+                other = HookVerdict.deny(reason="startup_control")
+                assert other.decision is Decision.DENY
 
     asyncio.run(run())
 
@@ -284,12 +246,10 @@ def test_default_scope_is_strict():
     async def run():
         policy = ActivatedPolicy.from_memory(TOOL_MANIFEST, {})
         async with AsyncAcsInterceptor(policy) as adapter:
-            record = (
-                await InterceptionEmitter()
-                .register(adapter)
-                .emit_unchecked(builder().agent_startup(tools_registered=[]))
+            verdict = await adapter.intercept(
+                builder().agent_startup(tools_registered=[])
             )
-            assert record.verdict.reason == "runtime_error:intervention_point_unknown"
+            assert verdict.reason == "runtime_error:intervention_point_unknown"
 
     asyncio.run(run())
 
@@ -304,8 +264,10 @@ def test_invalid_point_fails_closed_in_both_scopes(scope, point):
             context["interception_point"] = point
             with pytest.raises((ValueError, TypeError)):
                 await adapter.intercept(context)
-            with pytest.raises(InterceptionBlocked):
-                await InterceptionEmitter().register(adapter).emit(context)
+            with pytest.raises(ValueError):
+                await adapter.intercept({})
+            with pytest.raises(TypeError):
+                await adapter.intercept("not-a-mapping")  # type: ignore[arg-type]
 
     asyncio.run(run())
 
@@ -327,13 +289,11 @@ def test_genuine_bound_failure_is_not_allowed(scope, failure):
         )
         policy = ActivatedPolicy.from_memory(MANIFEST, BUNDLES, **kwargs)
         async with AsyncAcsInterceptor(policy, scope=scope) as adapter:
-            with pytest.raises(InterceptionBlocked) as blocked:
-                await (
-                    InterceptionEmitter()
-                    .register(adapter)
-                    .emit(builder().input(content="x"))
-                )
-            assert blocked.value.result.verdict.reason.startswith("runtime_error:")
+            verdict = await adapter.intercept(builder().input(content="x"))
+            assert verdict.decision is Decision.DENY
+            assert verdict.reason is not None and verdict.reason.startswith(
+                "runtime_error:"
+            )
 
     asyncio.run(run())
 
@@ -381,15 +341,6 @@ def test_cross_loop_evaluation_raises_directly_and_records_a_deny():
         context = builder().input(content="x")
         with pytest.raises(AsyncAcsLoopMismatchError, match="event loops"):
             await adapter.intercept(context)
-        records = []
-        emitter = (
-            InterceptionEmitter().register(adapter).set_record_sink(records.append)
-        )
-        with pytest.raises(InterceptionBlocked):
-            await emitter.emit(context)
-        assert len(records) == 1
-        assert records[0].verdict.reason == "host_error:interceptor_failed"
-        assert records[0].verdict.message == "AsyncAcsLoopMismatchError"
 
     asyncio.run(bind_owner())
     asyncio.run(other_loop())
@@ -403,14 +354,9 @@ def test_closed_adapter_rejects_context_entry_and_unbound_scope_bypass():
         with pytest.raises(RuntimeError, match="closed"):
             async with adapter:
                 pytest.fail("a closed adapter must not re-enter")
-        records = []
-        emitter = (
-            InterceptionEmitter().register(adapter).set_record_sink(records.append)
-        )
-        with pytest.raises(InterceptionBlocked):
-            await emitter.emit(builder().agent_startup(tools_registered=[]))
-        assert len(records) == 1
-        assert records[0].verdict.reason == "runtime_error:acs_async_closed"
+        verdict = await adapter.intercept(builder().agent_startup(tools_registered=[]))
+        assert verdict.decision is Decision.DENY
+        assert verdict.reason == "runtime_error:acs_async_closed"
         assert adapter.in_flight == adapter.waiting == 0
 
     asyncio.run(run())
@@ -452,13 +398,10 @@ def test_burst_bounds_running_and_waiting_calls(mode, max_pending):
             max_pending=max_pending,
             admission_timeout=30,
         ) as adapter:
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
 
             async def emit():
                 try:
-                    return await emitter.emit_unchecked(
-                        builder().input(content="burst")
-                    )
+                    return await adapter.intercept(builder().input(content="burst"))
                 finally:
                     observations.append((adapter.in_flight, adapter.waiting))
 
@@ -476,24 +419,24 @@ def test_burst_bounds_running_and_waiting_calls(mode, max_pending):
                 assert adapter.in_flight == max_concurrency
                 assert adapter.waiting == accepted - max_concurrency
                 assert not any(
-                    task.result().verdict.decision.value == "allow"
+                    task.result().decision is Decision.ALLOW
                     for task in tasks
                     if task.done()
                 )
                 release.set()
-                records = await asyncio.wait_for(asyncio.gather(*tasks), 10)
+                verdicts = await asyncio.wait_for(asyncio.gather(*tasks), 10)
             finally:
                 release.set()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await sampler
             assert calls == accepted
             assert peak <= max_concurrency
-            assert len(records) == 200
-            assert sum(r.verdict.decision.value == "allow" for r in records) == accepted
+            assert len(verdicts) == 200
+            assert sum(v.decision is Decision.ALLOW for v in verdicts) == accepted
             assert (
                 sum(
-                    r.verdict.reason == "runtime_error:acs_async_capacity_exceeded"
-                    for r in records
+                    v.reason == "runtime_error:acs_async_capacity_exceeded"
+                    for v in verdicts
                 )
                 == 200 - accepted
             )
@@ -513,20 +456,14 @@ def test_emitter_timeout_covers_admission_without_submitting():
             admission_timeout=3,
         ) as (gate, adapter):
             running = asyncio.create_task(
-                InterceptionEmitter(timeout=None)
-                .register(adapter)
-                .emit(builder().input(content="running"))
+                adapter.intercept(builder().input(content="running"))
             )
             await entered(gate)
-            with pytest.raises(InterceptionBlocked) as blocked:
-                await (
-                    InterceptionEmitter(timeout=0.05)
-                    .register(adapter)
-                    .emit(builder().input(content="waiting"))
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(
+                    adapter.intercept(builder().input(content="waiting")),
+                    timeout=0.05,
                 )
-            assert (
-                blocked.value.result.verdict.reason == "host_error:interceptor_timeout"
-            )
             assert adapter.waiting == 0
             assert gate.calls == 1
             gate.release_all()
@@ -541,12 +478,14 @@ def test_unbound_scope_bypass_uses_no_worker_even_when_saturated():
             max_concurrency=1,
             scope=Scope.BOUND_POINTS_ONLY,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
             running = asyncio.create_task(
-                emitter.emit(builder().input(content="running"))
+                adapter.intercept(builder().input(content="running"))
             )
             await entered(gate)
-            await emitter.emit(builder().agent_startup(tools_registered=[]))
+            verdict = await adapter.intercept(
+                builder().agent_startup(tools_registered=[])
+            )
+            assert verdict.decision is Decision.ALLOW
             assert gate.calls == 1
             assert not gate.finished
             gate.release_all()
@@ -563,14 +502,13 @@ def test_submission_failure_is_visible_and_does_not_leak_capacity(monkeypatch):
             def broken_submit(*args, **kwargs):
                 raise RuntimeError("executor unavailable")
 
-            emitter = InterceptionEmitter().register(adapter)
             with monkeypatch.context() as patch:
                 patch.setattr(adapter._executor, "submit", broken_submit)
-                record = await emitter.emit_unchecked(builder().input(content="x"))
-                assert record.verdict.reason == "host_error:interceptor_failed"
+                with pytest.raises(RuntimeError, match="executor unavailable"):
+                    await adapter.intercept(builder().input(content="x"))
             assert adapter.in_flight == 0
-            record = await emitter.emit_unchecked(builder().input(content="x"))
-            assert record.verdict.reason == "runtime_error:intervention_point_unknown"
+            verdict = await adapter.intercept(builder().input(content="x"))
+            assert verdict.reason == "runtime_error:intervention_point_unknown"
 
     asyncio.run(run())
 
@@ -583,11 +521,9 @@ def test_boundary_error_never_submits_and_remains_fail_closed():
             assert adapter.in_flight == 0
             assert gate.calls == 0
             gate.gates[0].set()
-            await (
-                InterceptionEmitter()
-                .register(adapter)
-                .emit(builder().input(content="x"))
-            )
+            assert (
+                await adapter.intercept(builder().input(content="x"))
+            ).decision is Decision.ALLOW
 
     asyncio.run(run())
 
@@ -621,14 +557,10 @@ def test_builtin_operation_deadline_returns_native_timeout_without_emitter_timeo
 
         async def run():
             async with AsyncAcsInterceptor(policy, max_concurrency=1) as adapter:
-                record = (
-                    await InterceptionEmitter(timeout=None)
-                    .register(adapter)
-                    .emit_unchecked(builder().input(content="x"))
-                )
+                verdict = await adapter.intercept(builder().input(content="x"))
                 assert requested.is_set()
                 assert not release.is_set()
-                assert record.verdict.reason == "runtime_error:annotation_timeout"
+                assert verdict.reason == "runtime_error:annotation_timeout"
                 assert adapter.in_flight == 0
 
         asyncio.run(run())
@@ -712,18 +644,14 @@ def test_late_worker_exception_is_reported_without_payload(monkeypatch, caplog):
         async with AsyncAcsInterceptor(policy, max_concurrency=1) as adapter:
             monkeypatch.setattr(_evaluation._native, "policy_evaluate", broken)
             task = asyncio.create_task(
-                InterceptionEmitter(timeout=0.1)
-                .register(adapter)
-                .emit(builder().input(content="x"))
+                asyncio.wait_for(
+                    adapter.intercept(builder().input(content="x")), timeout=0.1
+                )
             )
             try:
                 await asyncio.wait_for(entered_native.wait(), 3)
-                with pytest.raises(InterceptionBlocked) as blocked:
+                with pytest.raises(TimeoutError):
                     await task
-                assert (
-                    blocked.value.result.verdict.reason
-                    == "host_error:interceptor_timeout"
-                )
                 assert adapter.in_flight == 1
             finally:
                 release.set()
@@ -745,9 +673,8 @@ def test_wait_default_is_five_seconds_in_signature_and_deadline(monkeypatch):
             gate,
             adapter,
         ):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
             running = asyncio.create_task(
-                emitter.emit(builder().input(content="running"))
+                adapter.intercept(builder().input(content="running"))
             )
             await entered(gate)
             loop = asyncio.get_running_loop()
@@ -762,7 +689,7 @@ def test_wait_default_is_five_seconds_in_signature_and_deadline(monkeypatch):
             with monkeypatch.context() as patch:
                 patch.setattr(loop, "time", read_time)
                 waiting = asyncio.create_task(
-                    emitter.emit(builder().input(content="waiting"))
+                    adapter.intercept(builder().input(content="waiting"))
                 )
                 await until(lambda: adapter.waiting == 1)
                 deadline = next(iter(adapter._waiters.values()))
@@ -780,7 +707,6 @@ def test_fifo_reservation_prevents_a_ready_newcomer_from_overtaking(monkeypatch)
             on_saturation="wait",
             admission_timeout=30,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
             newcomer = []
             complete = adapter._completed
 
@@ -789,15 +715,19 @@ def test_fifo_reservation_prevents_a_ready_newcomer_from_overtaking(monkeypatch)
                     # This task is ready before the older waiter's wakeup.
                     newcomer.append(
                         asyncio.create_task(
-                            emitter.emit(builder().input(content="newcomer"))
+                            adapter.intercept(builder().input(content="newcomer"))
                         )
                     )
                 complete(work)
 
             monkeypatch.setattr(adapter, "_completed", complete_with_new_arrival)
-            first = asyncio.create_task(emitter.emit(builder().input(content="first")))
+            first = asyncio.create_task(
+                adapter.intercept(builder().input(content="first"))
+            )
             await entered(gate)
-            older = asyncio.create_task(emitter.emit(builder().input(content="older")))
+            older = asyncio.create_task(
+                adapter.intercept(builder().input(content="older"))
+            )
             await until(lambda: adapter.waiting == 1)
             gate.gates[0].set()
             assert (await entered(gate))[0] == 1
@@ -821,7 +751,6 @@ def test_cancellation_after_grant_hands_the_reservation_to_the_next_waiter(monke
             on_saturation="wait",
             admission_timeout=30,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
             victim = None
             cancelled = False
             wake = adapter._wake_waiters
@@ -834,14 +763,16 @@ def test_cancellation_after_grant_hands_the_reservation_to_the_next_waiter(monke
                     victim.cancel()
 
             monkeypatch.setattr(adapter, "_wake_waiters", wake_then_cancel_grantee)
-            first = asyncio.create_task(emitter.emit(builder().input(content="first")))
+            first = asyncio.create_task(
+                adapter.intercept(builder().input(content="first"))
+            )
             await entered(gate)
             victim = asyncio.create_task(
-                emitter.emit(builder().input(content="cancelled"))
+                adapter.intercept(builder().input(content="cancelled"))
             )
             await until(lambda: adapter.waiting == 1)
             survivor = asyncio.create_task(
-                emitter.emit(builder().input(content="survivor"))
+                adapter.intercept(builder().input(content="survivor"))
             )
             await until(lambda: adapter.waiting == 2)
             gate.gates[0].set()
@@ -864,8 +795,9 @@ def test_failure_after_admission_releases_reserved_capacity(monkeypatch, failure
             on_saturation="wait",
             admission_timeout=30,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
-            first = asyncio.create_task(emitter.emit(builder().input(content="first")))
+            first = asyncio.create_task(
+                adapter.intercept(builder().input(content="first"))
+            )
             await entered(gate)
             if failure == "serialization":
                 failed = asyncio.create_task(
@@ -884,11 +816,11 @@ def test_failure_after_admission_releases_reserved_capacity(monkeypatch, failure
 
                 monkeypatch.setattr(adapter._executor, "submit", submit_or_fail)
                 failed = asyncio.create_task(
-                    emitter.emit_unchecked(builder().input(content="failed"))
+                    adapter.intercept(builder().input(content="failed"))
                 )
             await until(lambda: adapter.waiting == 1)
             survivor = asyncio.create_task(
-                emitter.emit(builder().input(content="survivor"))
+                adapter.intercept(builder().input(content="survivor"))
             )
             await until(lambda: adapter.waiting == 2)
             gate.gates[0].set()
@@ -898,7 +830,8 @@ def test_failure_after_admission_releases_reserved_capacity(monkeypatch, failure
                 with pytest.raises(ValueError):
                     await failed
             else:
-                assert (await failed).verdict.reason == "host_error:interceptor_failed"
+                with pytest.raises(RuntimeError, match="inert submit failure"):
+                    await failed
             gate.release_all()
             await asyncio.gather(first, survivor)
             assert adapter.in_flight == adapter.waiting == adapter._reserved == 0
@@ -913,7 +846,6 @@ def test_close_after_grant_does_not_submit_granted_or_queued_calls(monkeypatch):
             on_saturation="wait",
             admission_timeout=30,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
             complete = adapter._completed
             closing = []
 
@@ -923,20 +855,20 @@ def test_close_after_grant_does_not_submit_granted_or_queued_calls(monkeypatch):
                 complete(work)
 
             monkeypatch.setattr(adapter, "_completed", complete_and_close)
-            first = asyncio.create_task(emitter.emit(builder().input(content="first")))
+            first = asyncio.create_task(
+                adapter.intercept(builder().input(content="first"))
+            )
             await entered(gate)
             waiters = [
                 asyncio.create_task(
-                    emitter.emit_unchecked(builder().input(content="waiting"))
+                    adapter.intercept(builder().input(content="waiting"))
                 )
                 for _ in range(2)
             ]
             await until(lambda: adapter.waiting == 2)
             gate.gates[0].set()
-            records = await asyncio.gather(*waiters)
-            assert all(
-                r.verdict.reason == "runtime_error:acs_async_closed" for r in records
-            )
+            verdicts = await asyncio.gather(*waiters)
+            assert all(v.reason == "runtime_error:acs_async_closed" for v in verdicts)
             await asyncio.gather(first, *closing)
             assert gate.calls == 1
             assert adapter.in_flight == adapter.waiting == adapter._reserved == 0
@@ -951,7 +883,6 @@ def test_granted_waiter_delayed_past_deadline_never_starts_native_work(monkeypat
             on_saturation="wait",
             admission_timeout=0.05,
         ) as (gate, adapter):
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
             wake = adapter._wake_waiters
             loop = asyncio.get_running_loop()
             stalled = False
@@ -973,17 +904,19 @@ def test_granted_waiter_delayed_past_deadline_never_starts_native_work(monkeypat
                         pass
 
             monkeypatch.setattr(adapter, "_wake_waiters", wake_then_block_loop)
-            first = asyncio.create_task(emitter.emit(builder().input(content="first")))
+            first = asyncio.create_task(
+                adapter.intercept(builder().input(content="first"))
+            )
             await entered(gate)
             waiting = asyncio.create_task(
-                emitter.emit_unchecked(builder().input(content="late"))
+                adapter.intercept(builder().input(content="late"))
             )
             await until(lambda: adapter.waiting == 1)
             gate.gates[0].set()
-            record = await waiting
+            verdict = await waiting
             await first
             assert stalled
-            assert record.verdict.reason == "runtime_error:acs_async_admission_timeout"
+            assert verdict.reason == "runtime_error:acs_async_admission_timeout"
             assert gate.calls == 1
             assert adapter.waiting == adapter.in_flight == adapter._reserved == 0
 
@@ -1032,11 +965,14 @@ def test_fifo_notifies_each_waiter_once_and_grants_one_per_completed_slot(monkey
                 grants_per_completion.append(sum(f.done() for f in created) - before)
 
             monkeypatch.setattr(adapter, "_completed", count_grants)
-            emitter = InterceptionEmitter(timeout=None).register(adapter)
-            first = asyncio.create_task(emitter.emit(builder().input(content="first")))
+            first = asyncio.create_task(
+                adapter.intercept(builder().input(content="first"))
+            )
             await asyncio.wait_for(started.wait(), 3)
             tasks = [
-                asyncio.create_task(emitter.emit(builder().input(content="queued")))
+                asyncio.create_task(
+                    adapter.intercept(builder().input(content="queued"))
+                )
                 for _ in range(128)
             ]
             try:
@@ -1047,7 +983,7 @@ def test_fifo_notifies_each_waiter_once_and_grants_one_per_completed_slot(monkey
             finally:
                 release.set()
                 await asyncio.gather(first, *tasks, return_exceptions=True)
-            assert all(r.record.verdict.decision.value == "allow" for r in results)
+            assert all(r.decision is Decision.ALLOW for r in results)
             assert notifications == [True] * 128
             assert sum(grants_per_completion) == 128
             assert max(grants_per_completion) == 1

@@ -25,8 +25,9 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
 export declare function defaultLimits(): string
 
 /**
- * Evaluate one agent context (JSON object per AGENT-HOOKS-0.1 §4) on
- * the calling JS thread and return the verdict as wire JSON.
+ * Evaluate one Agent Hooks 0.8 request object on the calling JS thread
+ * and return the schema-validated `{ "verdict": ... }` response as
+ * wire JSON.
  *
  * The call blocks the JS thread until the engine returns, so no timer
  * can preempt it. `intercept_async` is the preemptable entry point.
@@ -34,16 +35,17 @@ export declare function defaultLimits(): string
 export declare function intercept(handle: ExternalObject<Handle>, contextJson: string): string
 
 /**
- * Evaluate one agent context on a thread of its own and resolve the
- * verdict as wire JSON.
+ * Evaluate one Agent Hooks 0.8 request object on a thread of its own
+ * and resolve the schema-validated `{ "verdict": ... }` response as
+ * wire JSON.
  *
  * The context is decoded and checked here, on the JS thread, so a
  * boundary problem throws synchronously as it does for `intercept`.
  * Evaluation then runs off the JS thread, which stays free to run
- * timers and host callbacks, so an agent-hooks emitter timeout can
- * preempt a slow evaluation. The promise rejects only if the engine
- * panics or no thread could be started; every evaluation failure is a
- * fail-closed `deny` verdict.
+ * timers and host callbacks, so a host timeout can preempt a slow
+ * evaluation. The promise rejects only if the engine panics or no
+ * thread could be started; every evaluation failure is a fail-closed
+ * `deny` verdict.
  *
  * The thread is the binding's own, not a libuv worker. A hung
  * dispatcher then holds one thread rather than a share of the pool
@@ -64,7 +66,7 @@ export declare function interceptorNew(manifestPath: string): ExternalObject<Han
 /**
  * Build a runtime handle from a manifest path, optionally overriding
  * the annotator dispatcher, policy dispatcher, telemetry sink, perf
- * telemetry level, and resource caps.
+ * telemetry level, resource caps, and trusted host agent identifier.
  *
  * Every callback is optional: absent means keep the zero-config
  * default for that slot. Callbacks cross the boundary as JSON strings,
@@ -92,7 +94,7 @@ export declare function interceptorNew(manifestPath: string): ExternalObject<Han
  * `policy_invocation_failed`) rather than silently reading as "no
  * annotation".
  */
-export declare function interceptorNewWithHooks(manifestPath: string, annotatorDispatcher?: ((arg0: string, arg1: string, arg2: string) => unknown) | undefined | null, policyDispatcher?: ((arg0: string) => unknown) | undefined | null, telemetrySink?: ((arg0: string) => unknown) | undefined | null, perfTelemetry?: string | undefined | null, limitsJson?: string | undefined | null): ExternalObject<Handle>
+export declare function interceptorNewWithHooks(manifestPath: string, annotatorDispatcher?: ((arg0: string, arg1: string, arg2: string) => unknown) | undefined | null, policyDispatcher?: ((arg0: string) => unknown) | undefined | null, telemetrySink?: ((arg0: string) => unknown) | undefined | null, perfTelemetry?: string | undefined | null, limitsJson?: string | undefined | null, agentId?: string | undefined | null): ExternalObject<Handle>
 
 /**
  * Compose a chain of manifest YAML documents (outermost base first)
@@ -154,7 +156,7 @@ export declare function policyActivateFromMemory(manifestYaml: string, bundlesJs
  * Activate a manifest and its Rego from memory against host-supplied
  * dispatchers.
  */
-export declare function policyActivateFromMemoryWithHooks(manifestYaml: string, bundlesJson: string, annotatorDispatcher?: ((arg0: string, arg1: string, arg2: string) => unknown) | undefined | null, policyDispatcher?: ((arg0: string) => unknown) | undefined | null): ExternalObject<PolicyHandle>
+export declare function policyActivateFromMemoryWithHooks(manifestYaml: string, bundlesJson: string, annotatorDispatcher?: ((arg0: string, arg1: string, arg2: string) => unknown) | undefined | null, policyDispatcher?: ((arg0: string) => unknown) | undefined | null, agentId?: string | undefined | null): ExternalObject<PolicyHandle>
 
 /**
  * Activate the manifest at `manifest_path` against host-supplied
@@ -162,20 +164,20 @@ export declare function policyActivateFromMemoryWithHooks(manifestYaml: string, 
  * contract; `policy_evaluate` is the synchronous path, so these
  * callbacks must return a string.
  */
-export declare function policyActivateWithHooks(manifestPath: string, annotatorDispatcher?: ((arg0: string, arg1: string, arg2: string) => unknown) | undefined | null, policyDispatcher?: ((arg0: string) => unknown) | undefined | null): ExternalObject<PolicyHandle>
+export declare function policyActivateWithHooks(manifestPath: string, annotatorDispatcher?: ((arg0: string, arg1: string, arg2: string) => unknown) | undefined | null, policyDispatcher?: ((arg0: string) => unknown) | undefined | null, agentId?: string | undefined | null): ExternalObject<PolicyHandle>
 
 /**
- * Evaluate one intervention point against an activated policy and
- * return the verdict as wire JSON.
+ * Evaluate one Agent Hooks 0.8 intervention point against an activated
+ * policy and return the schema-validated `{ "verdict": ... }` response
+ * as wire JSON.
  *
- * `point` is an agent-hooks intervention point name, such as `input`
- * or `pre_tool_call`. `context_json` is the agent context object
- * (AGENT-HOOKS-0.1 §4).
+ * `point` is an Agent Hooks 0.8 intervention point name, such as
+ * `input` or `pre_tool_call`. `context_json` is the 0.8 request object.
  *
  * A policy that does not bind `point` is not thrown at: it fails
  * closed with a `runtime_error:*` deny, exactly as every other
- * evaluation failure does. An unknown point name is a boundary problem
- * and throws.
+ * evaluation failure does. An unknown point name or malformed JSON is a
+ * boundary problem and throws.
  */
 export declare function policyEvaluate(handle: ExternalObject<PolicyHandle>, point: string, contextJson: string): string
 
@@ -248,12 +250,12 @@ export declare function streamSessionPending(handle: ExternalObject<StreamHandle
 export declare function streamSessionRecordOutcome(handle: ExternalObject<StreamHandle>, task: string, sourceType: string, start: number, end: number, outcome: string): void
 
 /**
- * Record an ACS verdict against the span `[start, end)` of
- * `source_type`, mapping its decision onto an outcome. A host feeds
- * the JSON returned by `policyEvaluate` straight back without
- * translating it.
+ * Validate and record an Agent Hooks 0.8 verdict object against the
+ * span `[start, end)` of `source_type`. Passing null/undefined or a
+ * malformed verdict settles the session closed with
+ * `host_error:verdict_invalid` and throws.
  */
-export declare function streamSessionRecordVerdict(handle: ExternalObject<StreamHandle>, task: string, sourceType: string, start: number, end: number, verdictJson: string): void
+export declare function streamSessionRecordVerdict(handle: ExternalObject<StreamHandle>, task: string, sourceType: string, start: number, end: number, verdictJson?: string | undefined | null): void
 
 /**
  * Offset of `track` the host may release through, or `null` once the

@@ -174,3 +174,66 @@ print("finite-growth-bound")
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "finite-growth-bound"
+
+
+def test_worker_ipc_preserves_result_labels() -> None:
+    import asyncio
+
+    from agent_control_spec import AGENT_HOOKS_SPEC, Decision
+    from agent_control_spec_remote_policy import (
+        PolicyPoller,
+        evaluate_policy_snapshot,
+    )
+    from agent_control_spec_remote_policy.poller import JsonValue
+
+    from .test_remote_policy import (
+        FakeClock,
+        MemorySource,
+        configuration,
+        document,
+        reply,
+    )
+
+    manifest = (
+        'agent_control_specification_version: "0.4.0-alpha.1"\n'
+        "policies:\n"
+        "  ifc:\n"
+        "    type: rego\n"
+        "    query: data.ifc.verdict\n"
+        "intervention_points:\n"
+        "  post_tool_call:\n"
+        '    policy_target: "$.tool_result"\n'
+        "    policy:\n"
+        "      id: ifc\n"
+    )
+    rego = (
+        "package ifc\n"
+        "verdict := {\n"
+        '  "decision": "allow",\n'
+        '  "result_labels": ["pii", "internal"],\n'
+        "}\n"
+    )
+
+    async def scenario() -> None:
+        config = configuration(1)
+        source = MemorySource(config)
+        agent = config.agents[0]
+        doc = document(agent)
+        doc["manifest"] = manifest
+        doc["bundles"] = {"ifc": {"modules": {"ifc.rego": rego}}}
+        source.responses[agent.agent_id] = reply(doc)
+        async with PolicyPoller(config, source, clock=FakeClock()) as poller:
+            request: dict[str, JsonValue] = {
+                "spec": AGENT_HOOKS_SPEC,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "interception_point": "post_tool_call",
+                "tool_call": {"id": "c1", "name": "read_db", "args": {}},
+                "tool_result": {"value": "ssn=123", "is_error": False},
+            }
+            verdict = await evaluate_policy_snapshot(
+                poller.get_policy(agent.agent_id), "post_tool_call", request
+            )
+            assert verdict.decision is Decision.ALLOW
+            assert verdict.result_labels == ("pii", "internal")
+
+    asyncio.run(scenario())

@@ -13,19 +13,13 @@ import subprocess
 import sys
 import unittest
 
-from agent_control_spec import AcsInterceptor, ActivatedPolicy
-from agent_hooks import (
-    AgentContextBuilder,
-    ApprovalOutcome,
-    ApprovalResolution,
-    CompositionConfig,
+from agent_control_spec import (
+    AGENT_HOOKS_SPEC,
+    AcsInterceptor,
+    ActivatedPolicy,
     Decision,
-    EnforcementMode,
-    InterceptionEmitter,
-    OnApproval,
-    Verdict,
 )
-from compose import EXAMPLE, make_emitter, refund
+from compose import EXAMPLE, SequentialHookHost, make_host, refund, refund_request
 
 ROOT = EXAMPLE.parents[1]
 REPOSITORY_BLOB = "https://github.com/responsibleai/agent-control-spec/blob/main/"
@@ -36,11 +30,7 @@ def documentation_targets(text):
 
 
 def context(order_id="A-1001", amount=40):
-    return AgentContextBuilder(
-        agent_id="refund-assistant", framework="test", session_id="test"
-    ).pre_tool_call(
-        call_id="c1", name="issue_refund", args={"order_id": order_id, "amount": amount}
-    )
+    return refund_request("c1", order_id, amount)
 
 
 class SdkTests(unittest.TestCase):
@@ -66,9 +56,19 @@ class SdkTests(unittest.TestCase):
                 verdict = policy.evaluate("pre_tool_call", ctx)
                 self.assertEqual(verdict.decision, decision)
                 self.assertEqual(ctx, original)
+        input_request = {
+            "spec": AGENT_HOOKS_SPEC,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "interception_point": "input",
+            "input": {"role": "user", "content": "hello"},
+        }
+        self.assertEqual(
+            policy.evaluate("input", input_request).reason,
+            "runtime_error:intervention_point_unknown",
+        )
         self.assertEqual(
             policy.evaluate("input", context()).reason,
-            "runtime_error:intervention_point_unknown",
+            "runtime_error:request_invalid",
         )
         with self.assertRaises(ValueError):
             policy.evaluate("typo", context())
@@ -118,7 +118,8 @@ class SdkTests(unittest.TestCase):
                 sys.executable,
                 "-c",
                 "\n\n".join(blocks)
-                + "\nassert policy.evaluate('pre_tool_call', context).transform.value == 100\n",
+                + "\nassert policy.evaluate('pre_tool_call', context).transform == "
+                "{'args': {'order_id': 'A-1001', 'amount': 100}}\n",
             ],
             cwd=ROOT,
             check=True,
@@ -128,7 +129,7 @@ class SdkTests(unittest.TestCase):
         )
         self.assertIn("'decision': 'allow'", result.stdout)
         self.assertIn("'decision': 'transform'", result.stdout)
-        self.assertIn("'value': 100", result.stdout)
+        self.assertIn("'amount': 100", result.stdout)
 
     def test_sdk_readme_async_block(self):
         readme = (ROOT / "sdk/python/README.md").read_text()
@@ -221,8 +222,6 @@ class SdkTests(unittest.TestCase):
             "{'order_id': 'A-1001', 'amount': 40}\n"
             "assert issue_refund.call_args_list[1].kwargs == "
             "{'order_id': 'A-1003', 'amount': 100}\n"
-            "assert emitter.results == []\n"
-            "assert emitter.records_dropped == 0\n"
             "try:\n"
             "    asyncio.run(guarded_refund('bad-json', 'A-1001', object()))\n"
             "except TypeError:\n"
@@ -231,7 +230,6 @@ class SdkTests(unittest.TestCase):
             "    raise AssertionError('unserializable arguments must propagate an error')\n"
             "assert issue_refund.call_count == 2\n"
             "assert len(ledger) == 2\n"
-            "assert emitter.results == []\n"
         )
         result = subprocess.run(
             [
@@ -253,11 +251,11 @@ class SdkTests(unittest.TestCase):
 
 class CompositionTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.emitter = make_emitter()
+        self.host = make_host()
         self.ledger = []
 
     async def test_both_allow(self):
-        record = await refund(self.emitter, context(), self.ledger)
+        record = await refund(self.host, context(), self.ledger)
         self.assertTrue(record.proceeds)
         self.assertEqual(record.verdict.decision, Decision.ALLOW)
         self.assertEqual(
@@ -265,14 +263,10 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
             [("limits", Decision.ALLOW), ("orders", Decision.ALLOW)],
         )
         self.assertEqual(self.ledger, [{"order_id": "A-1001", "amount": 40}])
-        self.assertEqual(
-            record.composition.to_wire(), {"profile": "sequential/run_all"}
-        )
+        self.assertEqual(record.profile, "sequential/run_all")
 
     async def test_second_control_deny_prevents_invocation(self):
-        record = await refund(
-            self.emitter, context(order_id="blocked-order"), self.ledger
-        )
+        record = await refund(self.host, context(order_id="blocked-order"), self.ledger)
         self.assertFalse(record.proceeds)
         self.assertEqual(record.verdict.reason, "order_not_permitted")
         self.assertEqual(
@@ -282,20 +276,20 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_transform_folds_into_second_evaluation_and_operation(self):
         ctx = context(order_id="A-1003", amount=150)
-        original_args = ctx["tool_call"]["args"]
-        record = await refund(self.emitter, ctx, self.ledger)
+        original_args = copy.deepcopy(ctx["tool_call"]["args"])
+        record = await refund(self.host, ctx, self.ledger)
         self.assertTrue(record.proceeds)
         self.assertEqual(record.verdict.decision, Decision.TRANSFORM)
         self.assertEqual(
             [v.decision for v in record.verdicts], [Decision.TRANSFORM, Decision.ALLOW]
         )
         self.assertEqual(original_args["amount"], 150)
-        self.assertEqual(ctx["tool_call"]["args"]["amount"], 100)
+        self.assertEqual(record.effective_args["amount"], 100)
         self.assertEqual(self.ledger, [{"order_id": "A-1003", "amount": 100}])
 
     async def test_transform_then_deny_still_prevents_invocation(self):
         record = await refund(
-            self.emitter, context(order_id="blocked-order", amount=150), self.ledger
+            self.host, context(order_id="blocked-order", amount=150), self.ledger
         )
         self.assertFalse(record.proceeds)
         self.assertEqual(
@@ -304,16 +298,50 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ledger, [])
 
     async def test_parallel_profile_does_not_fold_transform(self):
-        self.emitter.set_composition(CompositionConfig.strictest())
-        record = await refund(self.emitter, context(amount=150), self.ledger)
+        host = make_host(profile="parallel/strictest")
+        record = await refund(host, context(amount=150), self.ledger)
         self.assertFalse(record.proceeds)
         self.assertEqual(record.verdict.reason, "order_not_permitted")
         self.assertEqual(self.ledger, [])
 
+    async def test_nested_args_transform_and_parallel_transform_semantics(self):
+        # Nested dict args must deep-thaw without TypeError on MappingProxyType.
+        nested_req = refund_request("nested-1", "A-1001", 150)
+        nested_req["tool_call"]["args"]["metadata"] = {"channel": {"region": "us-east"}}
+        record = await self.host.evaluate(nested_req)
+        self.assertTrue(record.proceeds)
+        self.assertEqual(record.effective_args["amount"], 100)
+        self.assertEqual(
+            record.effective_args["metadata"], {"channel": {"region": "us-east"}}
+        )
+
+        # Parallel profile with a single transforming control applies that transform.
+        single_parallel = SequentialHookHost(
+            [("limits", AcsInterceptor(str(EXAMPLE / "limits.yaml")))],
+            profile="parallel/strictest",
+        )
+        single_record = await refund(single_parallel, context(amount=150), [])
+        self.assertTrue(single_record.proceeds)
+        self.assertEqual(single_record.effective_args["amount"], 100)
+
+        # Parallel profile with two transforming controls denies with transform_conflict.
+        conflict_parallel = SequentialHookHost(
+            [
+                ("limits_a", AcsInterceptor(str(EXAMPLE / "limits.yaml"))),
+                ("limits_b", AcsInterceptor(str(EXAMPLE / "limits.yaml"))),
+            ],
+            profile="parallel/strictest",
+        )
+        conflict_record = await refund(conflict_parallel, context(amount=150), [])
+        self.assertFalse(conflict_record.proceeds)
+        self.assertEqual(
+            conflict_record.verdict.reason, "host_error:transform_conflict"
+        )
+
     async def test_invalid_amounts_fail_closed(self):
         for amount in (-1, 0, True, "40", None):
             with self.subTest(amount=amount):
-                record = await refund(self.emitter, context(amount=amount), self.ledger)
+                record = await refund(self.host, context(amount=amount), self.ledger)
                 self.assertFalse(record.proceeds)
                 self.assertEqual(record.verdict.reason, "amount_invalid")
                 self.assertEqual(len(record.verdicts), 2)
@@ -323,15 +351,18 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         def broken_policy(_invocation):
             raise RuntimeError("deterministic test failure")
 
-        emitter = InterceptionEmitter(composition=CompositionConfig.run_all())
-        emitter.register(
-            AcsInterceptor(
-                str(EXAMPLE / "limits.yaml"), policy_dispatcher=broken_policy
-            ),
-            "broken",
+        host = SequentialHookHost(
+            [
+                (
+                    "broken",
+                    AcsInterceptor(
+                        str(EXAMPLE / "limits.yaml"), policy_dispatcher=broken_policy
+                    ),
+                ),
+                ("orders", AcsInterceptor(str(EXAMPLE / "orders.yaml"))),
+            ]
         )
-        emitter.register(AcsInterceptor(str(EXAMPLE / "orders.yaml")), "orders")
-        record = await refund(emitter, context(), self.ledger)
+        record = await refund(host, context(), self.ledger)
         self.assertFalse(record.proceeds)
         self.assertEqual(
             record.verdict.reason, "runtime_error:policy_invocation_failed"
@@ -341,10 +372,13 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ledger, [])
 
     async def test_unbound_point_never_reaches_operation(self):
-        ctx = AgentContextBuilder(
-            agent_id="a", framework="test", session_id="unbound"
-        ).input(content="hello")
-        record = await refund(self.emitter, ctx, self.ledger)
+        ctx = {
+            "spec": AGENT_HOOKS_SPEC,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "interception_point": "input",
+            "input": {"role": "user", "content": "hello"},
+        }
+        record = await refund(self.host, ctx, self.ledger)
         self.assertFalse(record.proceeds)
         self.assertEqual(
             record.verdict.reason, "runtime_error:intervention_point_unknown"
@@ -354,137 +388,86 @@ class CompositionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unserializable_input_raises_without_effect_or_record(self):
         with self.assertRaises(TypeError):
-            await refund(self.emitter, context(amount=object()), self.ledger)
+            await refund(self.host, context(amount=object()), self.ledger)
         self.assertEqual(self.ledger, [])
-        self.assertEqual(self.emitter.results, [])
+        self.assertEqual(len(self.host.results), 0)
 
     async def test_record_buffer_is_bounded_and_can_be_drained(self):
-        builder = AgentContextBuilder(
-            agent_id="a", framework="test", session_id="retention"
-        )
         for number in range(500):
-            ctx = builder.pre_tool_call(
-                call_id=str(number),
-                name="issue_refund",
-                args={"order_id": "A-1001", "amount": 40},
-            )
-            await refund(self.emitter, ctx, self.ledger)
+            ctx = refund_request(str(number), "A-1001", 40)
+            await refund(self.host, ctx, self.ledger)
             await asyncio.sleep(0)
-        self.assertEqual(len(self.emitter.results), 100)
-        self.assertEqual(self.emitter.records_dropped, 400)
-        drained = self.emitter.take_records()
+        self.assertEqual(len(self.host.results), 100)
+        self.assertEqual(self.host.records_dropped, 400)
+        drained = self.host.take_records()
         self.assertEqual([r.sequence for r in drained], list(range(400, 500)))
-        self.assertEqual(self.emitter.results, [])
+        self.assertEqual(len(self.host.results), 0)
         self.assertEqual(len(self.ledger), 500)
 
     async def test_draining_each_call_retains_no_copies_and_drops_nothing(self):
-        builder = AgentContextBuilder(
-            agent_id="a", framework="test", session_id="drain"
-        )
         for number in range(500):
-            ctx = builder.pre_tool_call(
-                call_id=str(number),
-                name="issue_refund",
-                args={"order_id": "A-1001", "amount": 40},
-            )
-            record = await refund(self.emitter, ctx, self.ledger)
-            self.assertEqual(self.emitter.take_records(), [record])
-            self.assertEqual(self.emitter.results, [])
+            ctx = refund_request(str(number), "A-1001", 40)
+            record = await refund(self.host, ctx, self.ledger)
+            self.assertEqual(self.host.take_records(), [record])
+            self.assertEqual(len(self.host.results), 0)
             await asyncio.sleep(0)
-        self.assertEqual(self.emitter.records_dropped, 0)
+        self.assertEqual(self.host.records_dropped, 0)
 
-    async def test_approval_profiles(self):
-        class Approver:
-            calls = 0
-
-            def resolve(self, request):
-                self.calls += 1
-                return ApprovalResolution(
-                    ApprovalOutcome.APPROVE,
-                    request.context_identity,
-                    verdict=Verdict.allow(),
-                )
-
-        # Override only the first ACS policy output to exercise the approval seam.
+    async def test_liftable_deny_blocks_without_approval_resolver(self):
         def needs_review(_invocation):
             return {"decision": "escalate", "reason": "review_required"}
 
-        for profile, permitted, controls, resolver_calls in (
-            (CompositionConfig.run_all(), False, 2, 0),
-            (CompositionConfig.first_deny(OnApproval.STOP), True, 1, 1),
-            (CompositionConfig.first_deny(OnApproval.RESUME), False, 2, 1),
-        ):
-            with self.subTest(profile=profile.to_wire()):
-                approver = Approver()
-                emitter = InterceptionEmitter(composition=profile, resolver=approver)
-                emitter.register(
+        host = SequentialHookHost(
+            [
+                (
+                    "review",
                     AcsInterceptor(
                         str(EXAMPLE / "limits.yaml"), policy_dispatcher=needs_review
                     ),
-                    "review",
-                )
-                emitter.register(AcsInterceptor(str(EXAMPLE / "orders.yaml")), "orders")
-                # Inspect the fold without executing an intentionally unsafe combination.
-                record = await emitter.emit_unchecked(context(order_id="blocked-order"))
-                self.assertEqual(record.proceeds, permitted)
-                self.assertEqual(len(record.verdicts), controls)
-                self.assertEqual(approver.calls, resolver_calls)
-
-        no_resolver = InterceptionEmitter(composition=CompositionConfig.run_all())
-        no_resolver.register(
-            AcsInterceptor(
-                str(EXAMPLE / "limits.yaml"), policy_dispatcher=needs_review
-            ),
-            "review",
+                ),
+                ("orders", AcsInterceptor(str(EXAMPLE / "orders.yaml"))),
+            ]
         )
-        no_resolver.register(AcsInterceptor(str(EXAMPLE / "orders.yaml")), "orders")
-        blocked = await refund(no_resolver, context(), self.ledger)
+        blocked = await refund(host, context(), self.ledger)
         self.assertFalse(blocked.proceeds)
-        self.assertTrue(blocked.verdict.is_liftable)
+        self.assertEqual(blocked.verdict.decision, Decision.DENY)
+        self.assertEqual(blocked.verdict.approval, {})
         self.assertEqual(self.ledger, [])
 
-    async def test_invalid_transform_stops_run_all(self):
+    async def test_invalid_transform_fails_closed_at_projection(self):
         def invalid_transform(_invocation):
             return {
                 "decision": "transform",
                 "transform": {"path": "$target.missing", "value": 1},
             }
 
-        emitter = InterceptionEmitter(composition=CompositionConfig.run_all())
-        emitter.register(
-            AcsInterceptor(
-                str(EXAMPLE / "limits.yaml"), policy_dispatcher=invalid_transform
-            ),
-            "invalid",
+        host = SequentialHookHost(
+            [
+                (
+                    "invalid",
+                    AcsInterceptor(
+                        str(EXAMPLE / "limits.yaml"),
+                        policy_dispatcher=invalid_transform,
+                    ),
+                ),
+                ("orders", AcsInterceptor(str(EXAMPLE / "orders.yaml"))),
+            ]
         )
-        emitter.register(AcsInterceptor(str(EXAMPLE / "orders.yaml")), "orders")
-        record = await refund(emitter, context(), self.ledger)
+        record = await refund(host, context(), self.ledger)
         self.assertFalse(record.proceeds)
-        self.assertEqual(record.verdict.reason, "host_error:transform_invalid")
-        self.assertEqual(len(record.verdicts), 1)
+        self.assertEqual(record.verdict.reason, "runtime_error:policy_output_invalid")
         self.assertEqual(self.ledger, [])
-
-    async def test_evaluate_only_does_not_enforce(self):
-        emitter = InterceptionEmitter(
-            mode=EnforcementMode.EVALUATE_ONLY, composition=CompositionConfig.run_all()
-        )
-        emitter.register(AcsInterceptor(str(EXAMPLE / "limits.yaml")), "limits")
-        emitter.register(AcsInterceptor(str(EXAMPLE / "orders.yaml")), "orders")
-        record = await refund(emitter, context(order_id="blocked-order"), self.ledger)
-        self.assertTrue(record.proceeds)
-        self.assertEqual(record.verdict.decision, Decision.DENY)
-        self.assertEqual(self.ledger, [{"order_id": "blocked-order", "amount": 40}])
 
     async def test_full_example(self):
         from compose import main
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            await main(self.emitter)
+            await main(self.host)
         self.assertIn("deny: combined=deny, proceeds=False", output.getvalue())
         self.assertIn("transform: combined=transform, proceeds=True", output.getvalue())
-        self.assertEqual(self.emitter.results, [])
-        self.assertEqual(self.emitter.records_dropped, 0)
+        self.assertEqual(len(self.host.results), 0)
+        self.assertEqual(self.host.records_dropped, 0)
 
 
 if __name__ == "__main__":
