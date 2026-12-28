@@ -139,6 +139,73 @@ fn structures_are_maps_and_errors_retain_paths_and_locations() {
 }
 
 #[test]
+fn type_errors_retain_source_lines_after_tagged_multiline_scalars() {
+    let source = concat!(
+        "{agent_control_specification_version: 0.4.0-alpha.1,\n",
+        "  policies: {p: {type: test}},\n",
+        "  metadata: {integer: !!int \"1\\\n",
+        "    2\", float: !!float \"1\\\n",
+        "    .\\\n",
+        "    5\"}, intervention_points: {input: {policy_target: $snap.input, policy: {id: p}}}}",
+    );
+    for line_ending in ["\n", "\r\n", "\r"] {
+        let source = source.replace('\n', line_ending);
+        let manifest = Manifest::parse_yaml_str(&source).unwrap();
+        assert_eq!(manifest.metadata["integer"], json!(12));
+        assert_eq!(manifest.metadata["float"], json!(1.5));
+
+        let invalid = source.replace("policy: {id: p}", "policy: [p]");
+        let error = Manifest::parse_yaml_str(&invalid).unwrap_err();
+        assert_eq!(error.reason(), "runtime_error:manifest_invalid");
+        assert!(
+            error
+                .detail()
+                .starts_with("intervention_points.input.policy: "),
+            "{error}"
+        );
+        assert!(error.detail().contains("at line 6, column "), "{error}");
+    }
+}
+
+#[test]
+fn alias_errors_retain_distinct_source_lines_across_normalization() {
+    let source = format!(
+        "metadata: {{anchor: &p [p], value: !!bool \"tr\\\n  ue\"}}\n{}",
+        MANIFEST.replace("    policy:\n      id: p", "    policy: *p"),
+    );
+    let error = Manifest::parse_yaml_str(&source).unwrap_err();
+    assert_eq!(error.reason(), "runtime_error:manifest_invalid");
+    assert!(
+        error.detail().contains("defined at line 1, column "),
+        "{error}"
+    );
+    assert!(
+        error.detail().contains("used at line 10, column "),
+        "{error}"
+    );
+}
+
+#[test]
+fn budget_errors_retain_source_lines_after_tagged_multiline_scalars() {
+    let source = format!("metadata: {{value: !!bool \"tr\\\n  ue\"}}\n{MANIFEST}");
+    let error = Manifest::parse_yaml_str_with_limits(
+        &source,
+        Limits {
+            max_manifest_nodes: 5,
+            ..Limits::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.reason(), "runtime_error:resource_limit_exceeded");
+    assert!(
+        error
+            .detail()
+            .contains("nodes 6 exceeds max_manifest_nodes limit 5 at line 3, column 1"),
+        "{error}"
+    );
+}
+
+#[test]
 fn tabs_bom_and_explicit_scalar_tags() {
     for scalar in ["1", "abc", "-1"] {
         let block = format!("{MANIFEST}metadata:\n  value:\t{scalar}\n");
