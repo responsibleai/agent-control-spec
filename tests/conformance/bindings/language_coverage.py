@@ -226,30 +226,18 @@ def ffi_entry_points() -> set[str]:
     return set(re.findall(r"pub unsafe extern \"C\" fn (acs_\w+)", src))
 
 
-def unbound_from_dotnet() -> list[str]:
-    """C ABI entry points the .NET binding never declares.
-
-    .NET is the only binding that goes through the C ABI rather than
-    linking the engine directly, so an entry point added there and not
-    declared here is reachable from every language except .NET. The
-    token scan above cannot see it, because the capability it belongs to
-    may already be covered by a sibling entry point.
-    """
-    declared = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in (ROOT / "sdk/dotnet/src/AgentControlSpec").glob("*.cs")
+def unbound_from_dotnet(exported: set[str], source: str) -> list[str]:
+    """Return C ABI exports without a matching .NET import or exception."""
+    imports = set(
+        re.findall(
+            r"(?m)^[ \t]*\[LibraryImport\([^\n]*\)\]\s+"
+            r"private static partial \w+\s+(acs_\w+)\(",
+            source,
+        )
     )
-    # Freeing and string ownership are called by the SafeHandle and the
-    # marshaller, not declared as separate imports.
-    internal = {"acs_free_string"}
-    # Whole-word, because `acs_interceptor_new` is a substring of
-    # `acs_interceptor_new_ex`: a substring test would call the shorter
-    # one declared on the strength of the longer one.
-    return sorted(
-        name
-        for name in ffi_entry_points()
-        if name not in internal and not re.search(rf"\b{re.escape(name)}\b", declared)
-    )
+    # C callers have a basic constructor; .NET always passes options to the
+    # extended constructor.
+    return sorted(exported - imports - {"acs_interceptor_new"})
 
 
 def engine_symbols() -> set[str]:
@@ -293,9 +281,10 @@ def main() -> int:
         )
         failed = True
 
-    orphans = unbound_from_dotnet()
+    exported = ffi_entry_points()
+    orphans = unbound_from_dotnet(exported, sources["dotnet"])
     if orphans:
-        print("C ABI entry points the .NET binding does not declare:", file=sys.stderr)
+        print("C ABI entry points not covered by the .NET binding:", file=sys.stderr)
         for name in orphans:
             print(f"  {name}", file=sys.stderr)
         failed = True
@@ -322,9 +311,7 @@ def main() -> int:
     print(
         f"{len(NOT_A_CAPABILITY)} further symbols are data or internals, each with a stated reason"
     )
-    print(
-        f"all {len(ffi_entry_points())} C ABI entry points are declared by the .NET binding"
-    )
+    print(f"all {len(exported)} C ABI entry points are covered or have an exception")
     return 0
 
 

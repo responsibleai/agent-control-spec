@@ -1,6 +1,16 @@
 // Copyright (c) Microsoft. All rights reserved.
 
 use crate::{policy_input::canonical_json, JsonValue, RuntimeError};
+#[cfg(any(feature = "default-dispatchers", feature = "rego"))]
+use std::time::{Duration, Instant};
+
+#[cfg(any(feature = "default-dispatchers", feature = "rego"))]
+pub(crate) fn remaining_timeout(configured: Duration, deadline: Option<Instant>) -> Duration {
+    match deadline {
+        Some(end) => configured.min(end.saturating_duration_since(Instant::now())),
+        None => configured,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -50,6 +60,16 @@ impl Default for Limits {
 }
 
 impl Limits {
+    #[cfg(feature = "default-dispatchers")]
+    pub(crate) fn with_url_deadline(mut self, deadline: Option<Instant>) -> Self {
+        self.manifest_url_timeout_ms = remaining_timeout(
+            Duration::from_millis(self.manifest_url_timeout_ms),
+            deadline,
+        )
+        .as_millis() as u64;
+        self
+    }
+
     pub fn validate_json_depth(self, value: &JsonValue, context: &str) -> Result<(), RuntimeError> {
         validate_json_depth(value, 0, self.max_policy_input_depth, context)
     }

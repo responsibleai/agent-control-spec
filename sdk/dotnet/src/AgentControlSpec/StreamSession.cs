@@ -9,6 +9,7 @@
 
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using ResponsibleAI.AgentHooks;
 
 namespace AgentControlSpec;
 
@@ -246,15 +247,47 @@ public sealed class StreamSession : IDisposable
             _handle, task, Wire(sourceType), checked((uint)start), checked((uint)end), Wire(outcome));
 
     /// <summary>
-    /// Record a verdict against a span, mapping its decision onto an
-    /// outcome. Takes a verdict exactly as <see cref="ActivatedPolicy"/>
-    /// returns one, so a decision feeds straight back with nothing to
-    /// translate.
+    /// Validate and record an Agent Hooks 0.8 <see cref="HookVerdict"/> for
+    /// the request's input or the model's post-model span. The host must match
+    /// the verdict to the point and the exact text it evaluated.
+    /// An unresolved approval offer is still a deny. A transform ends the
+    /// session; re-evaluate the whole replacement before releasing it.
     /// </summary>
+    /// <exception cref="AgentControlSpecNativeException">
+    /// A malformed verdict settles the session as <c>host_error:verdict_invalid</c>.
+    /// </exception>
     public void RecordVerdict(
-        string task, StreamSourceType sourceType, int start, int end, string verdictJson) =>
+        string task, StreamSourceType sourceType, int start, int end, HookVerdict verdict)
+    {
+        ArgumentNullException.ThrowIfNull(verdict);
         Native.StreamRecordVerdict(
-            _handle, task, Wire(sourceType), checked((uint)start), checked((uint)end), verdictJson);
+            _handle, task, Wire(sourceType), checked((uint)start), checked((uint)end), MatchingWireVerdict(verdict));
+    }
+
+    private static string? MatchingWireVerdict(HookVerdict verdict)
+    {
+        string? expected = verdict.Decision switch
+        {
+            VerdictDecision.Allow => "allow",
+            VerdictDecision.Deny => "deny",
+            VerdictDecision.Transform => "transform",
+            _ => null,
+        };
+        try
+        {
+            var raw = verdict.Raw;
+            return expected is not null && raw.ValueKind == JsonValueKind.Object &&
+                raw.TryGetProperty("decision", out var decision) &&
+                decision.ValueKind == JsonValueKind.String && decision.ValueEquals(expected)
+                ? raw.GetRawText()
+                : null;
+        }
+        catch (ObjectDisposedException)
+        {
+            // A disposed document no longer supplies a verdict; native settlement fails closed.
+            return null;
+        }
+    }
 
     /// <summary>
     /// Recompute a track's watermark against the outcomes recorded so far.

@@ -65,58 +65,91 @@ Rust builds require Rust 1.89 or newer. See
 [manifest parsing](docs/manifest-parsing.md) for YAML typing rules, host-controlled
 parsing budgets and parser dependency details.
 
-Rust: add `agent-control-spec = "0.4.0-beta.1"` to `Cargo.toml`. Cargo
-does not match a pre-release from a bare version requirement, so name
-the exact string while the crate is pre-release. The bundled annotator
-dispatchers sit behind the `default-dispatchers` feature; the
-zero-config constructor below needs it. A tokio host that wants the
-emitter's timeout to bound ACS adds the `tokio` feature
-(`features = ["default-dispatchers", "tokio"]`): the interceptor then
-evaluates on a blocking worker so the timeout can fire, and the feature
-turns on the emitter's own `tokio-timeout`.
+Rust: if your host crate and this checkout are in sibling directories, add
+the ACS engine to the host crate with:
+
+```sh
+cargo add agent-control-spec --path ../agent-control-spec/engine --features default-dispatchers
+```
+
+If you use the published ACS `0.4.0-beta.2` instead, follow
+[that release's README](https://github.com/responsibleai/agent-control-spec/blob/v0.4.0-beta.2/README.md)
+for the Agent Hooks `0.1.0-beta.2` API. For the zero-config constructor below,
+enable `default-dispatchers` and `tokio` and run the emitter on a Tokio runtime
+with time enabled. If you disable the default features on ACS, also enable
+`rego` or `opa`. Use the same Agent Hooks Rust SDK version that
+[the engine](engine/Cargo.toml) uses:
 
 ```toml
 [dependencies]
-agent-control-spec = { version = "0.4.0-beta.1", features = ["default-dispatchers"] }
-agent-hooks-sdk = "0.1.0-beta.2"
-serde_json = "1"
+agent-hooks-sdk = { version = "=0.8.0-beta.1", features = ["v08"] }
 ```
 
-From a manifest to a registered interceptor:
+**Agent Hooks 0.8 is the default wire format for new Rust integrations.**
+The typed emitter writes `spec: "agent-hooks/0.8"`; there is no wire-version
+setting in ACS. Register the policy with the 0.8 emitter:
 
 ```rust
 use agent_control_spec::ActivatedPolicy;
-use agent_hooks::{AgentContextBuilder, EnforcementMode, InterceptionEmitter};
-use serde_json::json;
+use agent_hooks::v08::{HookEmitter, PreToolCallRequest, ToolCall};
 
-async fn guard() -> Result<(), Box<dyn std::error::Error>> {
-    // Once per policy version: read the manifest, load and compile its
-    // Rego, and ready every bound intervention point.
+fn guarded_emitter() -> Result<HookEmitter, Box<dyn std::error::Error>> {
     let policy = ActivatedPolicy::activate_from_path("manifest.yaml")?;
+    Ok(policy
+        .register_hooks(HookEmitter::builder(), Some("demo-agent"))?
+        .build()?)
+}
 
-    // Register the policy with an agent-hooks emitter. The emitter
-    // applies verdicts; ACS only computes them.
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
-    emitter.register(Box::new(policy.interceptor()));
-
-    // Emit one pre_tool_call context. A deny returns Err; an allow or
-    // transform returns the target the tool call must use.
-    let mut builder = AgentContextBuilder::new("demo-agent", "my-framework", "session-1");
-    let mut ctx = builder.pre_tool_call("call-1", "wire_transfer", json!({"amount": 100}));
-    match emitter.emit(&mut ctx).await {
-        Ok(outcome) => println!("proceed with {}", outcome.target),
-        Err(blocked) => println!("blocked: {blocked}"),
+async fn guard_call(
+    emitter: &HookEmitter,
+    request: PreToolCallRequest,
+) -> Result<ToolCall, Box<dyn std::error::Error>> {
+    let outcome = emitter.emit(request).await;
+    if !outcome.proceeds {
+        return Err("tool call blocked by policy".into());
     }
-    Ok(())
+    Ok(outcome.request.tool_call)
 }
 ```
 
-`activate_from_path` installs the bundled dispatchers: Rego in process,
-Cedar through the built-in evaluator, and the bundled annotators, which
-make HTTPS calls during evaluation when the manifest declares
-annotators. A host that wants its own dispatchers uses
-`ActivatedPolicy::activate_with` or `Runtime::new`, and
-`AcsInterceptor::new(runtime)` wraps a runtime directly.
+Use the returned tool call, not the original: it has any arguments the emitter
+replaced. Bind `pre_tool_call` in the manifest (for example, target
+`$snap.tool_call.args`). Unconfigured points deny; use `policy.governs(point)`
+if the host intentionally emits only for configured points. Before migrating
+a legacy manifest, check its selectors against the 0.8 request shape. For
+example, 0.8 uses `$snap.messages` at `pre_model_call` and `$snap.response` at
+`post_model_call`. Neither `session` nor `sequence` is a standard 0.8 request
+field. Pass a host-configured agent ID for Cedar or policies that read
+`$snap.agent`; ACS ignores identity supplied in the request.
+If a request contains a number ACS cannot represent without rounding,
+ACS denies it with `runtime_error:request_invalid` before dispatching.
+Unchanged numbers in an accepted whole-member transform retain their JSON
+spelling.
+
+On a Tokio host, enable ACS's `tokio` feature so the emitter can time out
+while evaluation runs on a blocking worker. Each binding admits up to eight
+queued or running evaluations; additional calls deny. A binding timeout covers
+queueing, annotation, and policy evaluation. The built-in HTTP annotators and
+in-process Rego take the smaller of their configured timeout and the time
+remaining. If the emitter stops waiting, ACS aborts queued work and stops
+admitting new dispatcher calls. Work that cannot be interrupted (for example
+Cedar or a synchronous host dispatcher) keeps its slot until it returns.
+Without an active Tokio runtime, timed bindings deny before calling a
+dispatcher; untimed bindings run inline. The Agent Hooks SDK can supply a
+default timeout when a timer is present. For deliberately synchronous hooks
+with no deadline, set `HookEmitter::builder().with_default_timeout_ms(None)`.
+The optional OPA CLI backend denies timed bindings because its subprocess
+I/O cannot honor the hook deadline.
+
+The engine's `decision` and `intervention_point.transformed` telemetry
+describes the engine evaluation, not the final hook outcome. The 0.8
+projection can deny a proposed transform that does not fit the point's
+writable member. Enforce and audit the emitter's effective verdict and request.
+
+The Rust `activate_from_path` convenience method uses Rego and the bundled
+annotators. Use `ActivatedPolicy::activate_with` for another policy dispatcher,
+such as the built-in Cedar evaluator. The .NET package has no hook wire-version
+selector or fallback.
 
 Python: [SDK quickstart](sdk/python/README.md) and
 [composing ACS controls through Agent Hooks](docs/ACS-AND-AGENT-HOOKS.md).
@@ -128,6 +161,3 @@ release, pre-releases included; the channel tags `alpha`, `beta` and
 
 .NET: `dotnet add package ResponsibleAI.AgentControlSpec --prerelease`,
 see the [.NET wrapper](sdk/dotnet/README.md).
-
-Current version: `0.4.0-beta.1`, the first beta of the re-based runtime.
-It depends on agent-hooks `0.1.0-beta.2`.

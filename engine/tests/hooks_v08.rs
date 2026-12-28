@@ -1,0 +1,258 @@
+// Copyright (c) Microsoft. All rights reserved.
+
+use agent_control_spec::{
+    ActivatedPolicy, AnnotatorDispatcher, AnnotatorInvocation, JsonValue, Manifest,
+    PolicyDispatcher, PreparedPolicyInvocation, RuntimeError,
+};
+use agent_hooks::v08::{
+    Decision, HookEmitter, HookEmitterBuilder, PreToolCallRequest, ValidateWire,
+};
+use serde_json::json;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+const MANIFEST: &str = r#"
+agent_control_specification_version: 0.4.0-alpha.1
+policies:
+  guard: {type: custom, adapter: fixture}
+intervention_points:
+  pre_tool_call:
+    policy: {id: guard}
+    policy_target: $snap.tool_call.args
+  pre_model_call:
+    policy: {id: guard}
+    policy_target: $snap.messages[0]
+  agent_startup:
+    policy: {id: guard}
+    policy_target: $snap.agent_init
+"#;
+
+const TOOL_CALL: &str = r#"{
+    "spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z",
+    "tool_call":{"id":"tc-1","name":"read","args":{"name":"demo"}},
+    "agent":{"id":"request-agent","unexpected":true},
+    "envelope":{"agent":{"id":"nested-agent"},"unrelated":true}
+}"#;
+
+struct NoAnnotations;
+
+impl AnnotatorDispatcher for NoAnnotations {
+    fn dispatch(
+        &self,
+        _: &str,
+        _: &AnnotatorInvocation,
+        _: &JsonValue,
+    ) -> Result<JsonValue, RuntimeError> {
+        unreachable!("fixture has no annotators")
+    }
+}
+
+struct TestPolicy<F>(F);
+
+impl<F> PolicyDispatcher for TestPolicy<F>
+where
+    F: Fn(&JsonValue) -> Result<JsonValue, RuntimeError> + Send + Sync,
+{
+    fn evaluate(&self, invocation: &PreparedPolicyInvocation) -> Result<JsonValue, RuntimeError> {
+        let PreparedPolicyInvocation::Custom(invocation) = invocation else {
+            unreachable!("fixture dispatches a custom policy")
+        };
+        (self.0)(&invocation.input)
+    }
+}
+
+fn activate(
+    dispatch: impl Fn(&JsonValue) -> Result<JsonValue, RuntimeError> + Send + Sync + 'static,
+) -> ActivatedPolicy {
+    ActivatedPolicy::activate_with(
+        Manifest::from_yaml_str(MANIFEST).unwrap(),
+        Arc::new(NoAnnotations),
+        Arc::new(TestPolicy(dispatch)),
+    )
+    .unwrap()
+}
+
+fn untimed_builder() -> HookEmitterBuilder {
+    HookEmitter::builder().with_default_timeout_ms(None)
+}
+
+#[tokio::test]
+async fn typed_requests_use_only_host_identity_for_policy_decisions() {
+    let policy = activate(|input| {
+        let snapshot = &input["snapshot"];
+        assert!(snapshot["envelope"].get("agent").is_none());
+        assert_eq!(snapshot["envelope"]["unrelated"], true);
+        Ok(if snapshot["agent"] == json!({"id": "host-agent"}) {
+            json!({"decision": "allow"})
+        } else {
+            assert!(snapshot.get("agent").is_none());
+            json!({"decision": "deny", "reason": "identity_required"})
+        })
+    });
+    for (agent_id, decision, reason) in [
+        (Some("host-agent"), Decision::Allow, None),
+        (None, Decision::Deny, Some("identity_required")),
+    ] {
+        let emitter = policy
+            .register_hooks(untimed_builder(), agent_id)
+            .unwrap()
+            .build()
+            .unwrap();
+        let request = PreToolCallRequest::from_wire_json(TOOL_CALL).unwrap();
+        let outcome = emitter.emit(request).await;
+        assert_eq!(outcome.proceeds, decision == Decision::Allow);
+        assert_eq!(outcome.verdict.decision, decision);
+        assert_eq!(outcome.verdict.reason.as_deref(), reason);
+    }
+    assert!(matches!(
+        policy.register_hooks(HookEmitter::builder(), Some(" ")),
+        Err(RuntimeError::ManifestInvalid(_))
+    ));
+}
+
+#[tokio::test]
+async fn pre_model_replaces_the_whole_messages_member_without_rounding_siblings() {
+    let policy = activate(|input| {
+        assert_eq!(input["snapshot"]["messages"][1]["precision"], 1.25);
+        Ok(json!({
+            "decision": "transform",
+            "transform": {"path": "$target.content", "value": "redacted"}
+        }))
+    });
+    let emitter = policy
+        .register_hooks(untimed_builder(), None)
+        .unwrap()
+        .build()
+        .unwrap();
+    let request = r#"{
+        "spec":"agent-hooks/0.8","interception_point":"pre_model_call","timestamp":"2026-01-01T00:00:00Z",
+        "model":{"id":"demo"},"messages":[
+            {"role":"user","content":"original"},
+            {"role":"assistant","content":"kept","precision":1.2500}
+        ]
+    }"#;
+    let outcome = emitter.emit_raw(request).await;
+    assert!(outcome.proceeds, "{:?}", outcome.verdict);
+    assert_eq!(outcome.verdict.decision, Decision::Transform);
+    let effective = outcome.request.as_raw_str();
+    assert!(effective.contains("1.2500"));
+    let effective: JsonValue = serde_json::from_str(effective).unwrap();
+    assert_eq!(
+        effective["messages"],
+        json!([
+            {"role": "user", "content": "redacted"},
+            {"role": "assistant", "content": "kept", "precision": 1.25}
+        ])
+    );
+    assert_eq!(effective["model"], json!({"id": "demo"}));
+}
+
+#[tokio::test]
+async fn inexact_numbers_deny_before_policy_dispatch() {
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let policy = activate({
+        let dispatches = Arc::clone(&dispatches);
+        move |_| {
+            dispatches.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({"decision": "allow"}))
+        }
+    });
+    let emitter = policy
+        .register_hooks(untimed_builder(), None)
+        .unwrap()
+        .build()
+        .unwrap();
+    for (number, reason) in [
+        ("1.0000000000000000001", "runtime_error:request_invalid"),
+        ("18446744073709551616", "host_error:context_invalid"),
+    ] {
+        let request = TOOL_CALL.replace(r#""name":"demo""#, &format!(r#""values":[{number}]"#));
+        let outcome = emitter.emit_raw(&request).await;
+        assert!(!outcome.proceeds, "{number}");
+        assert_eq!(outcome.verdict.decision, Decision::Deny);
+        assert_eq!(outcome.verdict.reason.as_deref(), Some(reason), "{number}");
+    }
+    assert_eq!(dispatches.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn malformed_and_unsupported_evaluations_deny_without_a_transform() {
+    let policy = activate(|input| {
+        if input["snapshot"].get("agent_init").is_some() {
+            return Ok(json!({
+                "decision": "transform",
+                "transform": {"path": "$target.tools_registered", "value": []}
+            }));
+        }
+
+        Err(RuntimeError::PolicyInvocationFailed(
+            "fixture failure".into(),
+        ))
+    });
+    let emitter = policy
+        .register_hooks(untimed_builder(), None)
+        .unwrap()
+        .build()
+        .unwrap();
+    let startup = r#"{
+        "spec":"agent-hooks/0.8","interception_point":"agent_startup","timestamp":"2026-01-01T00:00:00Z",
+        "agent_init":{"tools_registered":[]}
+    }"#;
+    let unconfigured = r#"{
+        "spec":"agent-hooks/0.8","interception_point":"input","timestamp":"2026-01-01T00:00:00Z",
+        "input":{"role":"user","content":"hi"}
+    }"#;
+    let legacy = TOOL_CALL.replace("agent-hooks/0.8", "agent-hooks/0.1");
+    for (request, reason) in [
+        (startup, "runtime_error:policy_output_invalid"),
+        (TOOL_CALL, "runtime_error:policy_invocation_failed"),
+        (unconfigured, "runtime_error:intervention_point_unknown"),
+        (legacy.as_str(), "host_error:context_invalid"),
+    ] {
+        let outcome = emitter.emit_raw(request).await;
+        assert!(!outcome.proceeds, "{reason}");
+        assert_eq!(outcome.verdict.decision, Decision::Deny);
+        assert_eq!(outcome.verdict.reason.as_deref(), Some(reason));
+        let verdict: JsonValue = serde_json::from_str(outcome.verdict.raw.as_raw_str()).unwrap();
+        assert!(verdict.get("transform").is_none());
+    }
+}
+
+#[test]
+fn a_timed_binding_without_an_executor_denies_before_dispatch() {
+    use std::{
+        future::Future,
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+
+    let dispatches = Arc::new(AtomicUsize::new(0));
+    let policy = activate({
+        let dispatches = Arc::clone(&dispatches);
+        move |_| {
+            dispatches.fetch_add(1, Ordering::Relaxed);
+            Ok(json!({"decision": "allow"}))
+        }
+    });
+    let builder = HookEmitter::builder()
+        .with_default_timeout_ms(1000)
+        .with_timeout_timer(|_| std::future::pending());
+    let emitter = policy
+        .register_hooks(builder, None)
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let mut call = pin!(emitter.emit_raw(TOOL_CALL));
+    let Poll::Ready(outcome) = call.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("without an executor the hook must deny without waiting");
+    };
+    assert!(!outcome.proceeds);
+    assert_eq!(
+        outcome.verdict.reason.as_deref(),
+        Some("runtime_error:acs_async_executor_unavailable"),
+    );
+    assert_eq!(dispatches.load(Ordering::Relaxed), 0);
+}

@@ -1,10 +1,15 @@
 # Tag-driven release pipeline.
 #
-# Trigger: push a tag `v*` (e.g. v0.4.0-beta.1); one tag releases all
-# packages together (see RELEASING.md). Or run manually with
-# dry_run=true to build everything and skip every upload. A manual run
-# never publishes: the preflight job refuses dry_run=false, so the only
-# path to the registries is a tag push.
+# Triggers:
+#   - Push tag `v<version>` (e.g. v0.4.0-beta.2): releases the shared Rust,
+#     Python (core + optional remote-policy), and Node packages together.
+#   - Push tag `v-dotnet-<version>` (e.g. v-dotnet-0.5.0-beta.1): releases
+#     only the .NET NuGet package (`ResponsibleAI.AgentControlSpec`) on its
+#     independent track without republishing Rust, Python, or Node.
+#   - Manual `workflow_dispatch` with `dry_run=true`: builds and verifies the
+#     selected track (`dotnet`, `shared`, or `all`) without attesting or
+#     uploading. Preflight refuses `dry_run=false`, so a pushed tag is the
+#     only path to the registries.
 #
 # Toolchains are pinned: the Rust toolchain below (keep it on the version
 # the ci workflow runs on stable today; see RELEASING.md), maturin by
@@ -47,10 +52,19 @@ on:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
+      track:
+        description: Release track to rehearse (`all`, `shared`, or `dotnet`).
+        type: choice
+        options: [all, shared, dotnet]
+        default: all
       dry_run:
-        description: Build everything and produce SBOMs; skip attestation and all uploads. Only `true` is accepted; a tag push is the only way to publish.
+        description: Build and produce SBOMs; skip attestation and all uploads. Only `true` is accepted; a tag push is the only way to publish.
         type: boolean
         default: true
+      expected_version:
+        description: Optional assertion on the target track's package version.
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -62,36 +76,97 @@ env:
   RUST_TOOLCHAIN: "1.99.0"
 
 jobs:
-  # Stops two mistakes before any build starts: a manual dispatch that
-  # asks to publish, and a tag whose name does not match the version the
-  # package manifests carry.
+  # Stops mistakes before any build starts: a manual dispatch that asks to
+  # publish, an unknown tag format, a tag whose name disagrees with the
+  # package manifests, or missing CHANGELOG notes.
   preflight:
     runs-on: ubuntu-latest
+    outputs:
+      track: ${{ steps.route.outputs.track }}
+      shared_version: ${{ steps.versions.outputs.shared_version }}
+      dotnet_version: ${{ steps.versions.outputs.dotnet_version }}
+      release_version: ${{ steps.versions.outputs.release_version }}
+      notes_heading: ${{ steps.versions.outputs.notes_heading }}
     steps:
       - name: Refuse a manual dispatch that asks to publish
         if: github.event_name == 'workflow_dispatch' && !inputs.dry_run
         run: |
-          echo "::error::A manual run cannot publish. Run it with dry_run=true, or push a v* tag to release."
+          echo "::error::A manual run cannot publish. Run it with dry_run=true, or push a v* or v-dotnet-* tag to release."
           exit 1
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Version surfaces agree
-        run: python3 scripts/check-version-consistency.py
-      - name: Tag name matches the version surfaces
-        if: github.ref_type == 'tag'
+      - name: Resolve release track
+        id: route
+        env:
+          REQUESTED_TRACK: ${{ inputs.track }}
+        shell: bash
         run: |
-          expected="${GITHUB_REF_NAME#v}"
-          actual=$(python3 scripts/check-version-consistency.py | sed -n 's/^package version surfaces agree: //p')
-          if [ "$expected" != "$actual" ]; then
-            echo "::error::tag $GITHUB_REF_NAME names version $expected but the package manifests say $actual"
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            case "$GITHUB_REF_NAME" in
+              v-dotnet-*) track="dotnet" ;;
+              v[0-9]*) track="shared" ;;
+              *)
+                echo "::error::Unsupported release tag '$GITHUB_REF_NAME'. Expected v<version> or v-dotnet-<version>."
+                exit 1
+                ;;
+            esac
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            case "$REQUESTED_TRACK" in
+              dotnet|shared|all) track="$REQUESTED_TRACK" ;;
+              *)
+                echo "::error::Unsupported track '$REQUESTED_TRACK'."
+                exit 1
+                ;;
+            esac
+          else
+            echo "::error::Unexpected release event '$GITHUB_EVENT_NAME' / ref type '$GITHUB_REF_TYPE'."
             exit 1
           fi
-          echo "tag $GITHUB_REF_NAME matches version $actual"
+          echo "track=$track" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check version surfaces and tag alignment
+        id: versions
+        env:
+          TRACK: ${{ steps.route.outputs.track }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(--track "$TRACK")
+          if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            args+=(--release-tag "$GITHUB_REF_NAME")
+          fi
+          if [ -n "$EXPECTED_VERSION" ]; then
+            args+=(--expected-version "$EXPECTED_VERSION")
+          fi
+          if ! out=$(python3 scripts/check-version-consistency.py "${args[@]}"); then
+            printf '%s\n' "$out"
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          shared=$(printf '%s\n' "$out" | sed -n 's/^package version surfaces agree: //p')
+          dotnet=$(printf '%s\n' "$out" | sed -n 's/^dotnet package version: //p')
+          if [ "$TRACK" = "dotnet" ]; then
+            release_version="$dotnet"
+            notes_heading=".NET SDK $dotnet"
+          else
+            release_version="$shared"
+            notes_heading="$shared"
+          fi
+          {
+            echo "shared_version=$shared"
+            echo "dotnet_version=$dotnet"
+            echo "release_version=$release_version"
+            echo "notes_heading=$notes_heading"
+          } >> "$GITHUB_OUTPUT"
       - name: Release notes exist for this version
-        if: github.ref_type == 'tag'
-        run: python3 scripts/release-notes.py "${GITHUB_REF_NAME#v}" > /dev/null
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          NOTES_HEADING: ${{ steps.versions.outputs.notes_heading }}
+        run: python3 scripts/release-notes.py "$NOTES_HEADING" > /dev/null
 
   python:
     needs: preflight
+    if: needs.preflight.outputs.track != 'dotnet'
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -165,6 +240,7 @@ jobs:
 
   rust:
     needs: preflight
+    if: needs.preflight.outputs.track != 'dotnet'
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -207,6 +283,7 @@ jobs:
   # arm64 builds on the arm64 runner, as the .NET job below does.
   node-build:
     needs: preflight
+    if: needs.preflight.outputs.track != 'dotnet'
     strategy:
       fail-fast: false
       matrix:
@@ -375,6 +452,7 @@ jobs:
   # supported RID and let the pack step assemble them.
   dotnet-native:
     needs: preflight
+    if: needs.preflight.outputs.track == 'dotnet' || needs.preflight.outputs.track == 'all'
     strategy:
       fail-fast: false
       matrix:
@@ -410,7 +488,8 @@ jobs:
           path: sdk/dotnet/native/runtimes/${{ matrix.rid }}/native/${{ matrix.lib }}
 
   dotnet:
-    needs: dotnet-native
+    needs: [preflight, dotnet-native]
+    if: needs.preflight.outputs.track == 'dotnet' || needs.preflight.outputs.track == 'all'
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -450,12 +529,18 @@ jobs:
           if ($packages.Count -ne 1) { throw "Expected exactly one NuGet package." }
           ./scripts/check-windows-cfg.ps1 -Package $packages[0].FullName -ExpectedDll sdk/dotnet/native/runtimes/win-x64/native/agent_control_spec_ffi.dll
       - name: Prove the packed artifact runs without a local engine build
+        env:
+          EXPECTED_DOTNET_VERSION: ${{ needs.preflight.outputs.dotnet_version }}
         shell: bash
         run: |
           set -euo pipefail
           nupkg=$(find sdk/dotnet/dist -name 'ResponsibleAI.AgentControlSpec.*.nupkg' -print -quit)
           version=$(basename "$nupkg" .nupkg)
           version=${version#ResponsibleAI.AgentControlSpec.}
+          if [ "$version" != "$EXPECTED_DOTNET_VERSION" ]; then
+            echo "::error::packed NuGet version '$version' does not match expected '$EXPECTED_DOTNET_VERSION'"
+            exit 1
+          fi
           bash tests/conformance/bindings/dotnet_package.sh "$PWD/sdk/dotnet/dist" "$version"
       - name: SBOM
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
@@ -480,11 +565,22 @@ jobs:
 
   # The SBOMs the jobs above upload expire with the workflow run. Attach
   # them to a GitHub Release so they outlive it, with the CHANGELOG
-  # section for the version as the notes. Runs only for a pushed tag, so
-  # a dry run (manual dispatch, even on a tag ref) never creates one.
+  # section for the version as the notes. Runs only for a pushed tag after
+  # every required publish leg for the selected track succeeds.
   github-release:
-    needs: [python, rust, node, dotnet]
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [preflight, python, rust, node, dotnet]
+    if: >-
+      !cancelled()
+      && github.event_name == 'push'
+      && github.ref_type == 'tag'
+      && needs.preflight.result == 'success'
+      && (
+        (needs.preflight.outputs.track == 'dotnet' && needs.dotnet.result == 'success')
+        || (needs.preflight.outputs.track == 'shared'
+            && needs.python.result == 'success'
+            && needs.rust.result == 'success'
+            && needs.node.result == 'success')
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -500,18 +596,26 @@ jobs:
         # to the existing release instead of failing on a duplicate.
         env:
           GH_TOKEN: ${{ github.token }}
+          TRACK: ${{ needs.preflight.outputs.track }}
+          RELEASE_VERSION: ${{ needs.preflight.outputs.release_version }}
+          NOTES_HEADING: ${{ needs.preflight.outputs.notes_heading }}
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          python3 scripts/release-notes.py "$version" > notes.md
+          python3 scripts/release-notes.py "$NOTES_HEADING" > notes.md
           ls -l sboms
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "release $GITHUB_REF_NAME exists, uploading SBOMs"
             gh release upload "$GITHUB_REF_NAME" sboms/* --clobber
             exit 0
           fi
-          prerelease=()
-          case "$version" in *-*) prerelease=(--prerelease);; esac
+          release_flags=()
+          if [ "$TRACK" = "dotnet" ]; then
+            title="ResponsibleAI.AgentControlSpec $RELEASE_VERSION"
+            release_flags+=(--latest=false)
+          else
+            title="agent-control-spec $RELEASE_VERSION"
+          fi
+          case "$RELEASE_VERSION" in *-*) release_flags+=(--prerelease);; esac
           gh release create "$GITHUB_REF_NAME" --verify-tag \
-            --title "agent-control-spec $version" \
-            --notes-file notes.md "${prerelease[@]}" sboms/*
+            --title "$title" \
+            --notes-file notes.md "${release_flags[@]}" sboms/*

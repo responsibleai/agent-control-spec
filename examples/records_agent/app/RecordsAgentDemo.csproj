@@ -5,10 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="../../../sdk/dotnet/src/AgentControlSpecification/AgentControlSpecification.csproj" />
+    <ProjectReference Include="../../../sdk/dotnet/src/AgentControlSpec/AgentControlSpec.csproj" />
   </ItemGroup>
 
   <ItemGroup>

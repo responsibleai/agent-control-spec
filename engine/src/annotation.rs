@@ -3,6 +3,7 @@
 use crate::{constants::annotation as annotation_key, manifest::Manifest, JsonValue, RuntimeError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,4 +132,17 @@ pub trait AnnotatorDispatcher: Send + Sync {
         annotator: &AnnotatorInvocation,
         preliminary_policy_input: &JsonValue,
     ) -> Result<JsonValue, RuntimeError>;
+
+    /// A timed evaluation supplies an absolute deadline. Implementations that
+    /// can bound their I/O should take the smaller of their own limit and the
+    /// time remaining; the default is compatible with synchronous dispatchers.
+    fn dispatch_with_deadline(
+        &self,
+        annotator_name: &str,
+        annotator: &AnnotatorInvocation,
+        preliminary_policy_input: &JsonValue,
+        _deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.dispatch(annotator_name, annotator, preliminary_policy_input)
+    }
 }

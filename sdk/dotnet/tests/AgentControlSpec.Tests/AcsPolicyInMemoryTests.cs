@@ -3,8 +3,9 @@
 // Activating a policy whose manifest and Rego are held in memory, which
 // is what a service keeping both in a database has instead of a path.
 
+using System.Text.Json;
 using System.Text.Json.Nodes;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 using Xunit;
 
 namespace AgentControlSpec.Tests;
@@ -47,12 +48,17 @@ public sealed class AcsPolicyInMemoryTests
         };
 
     private static string InputContext() =>
-        new AgentContextBuilder(agentId: "a", framework: "test", sessionId: "s")
-            .Input("hello")
-            .Json
-            .ToJsonString();
+        HookSerializer.Serialize(new AgentInputRequest
+        {
+            Timestamp = DateTimeOffset.UtcNow,
+            Input = new AgentInput
+            {
+                Role = AgentInputRole.User,
+                Content = JsonSerializer.SerializeToElement("hello"),
+            },
+        }).ToJsonString();
 
-    private static Verdict Decide(ActivatedPolicy policy) =>
+    private static HookVerdict Decide(ActivatedPolicy policy) =>
         policy.Evaluate(InterceptionPoint.Input, InputContext());
 
     [Fact]
@@ -63,7 +69,7 @@ public sealed class AcsPolicyInMemoryTests
 
         var verdict = Decide(policy);
 
-        Assert.Equal(Decision.Allow, verdict.Decision);
+        Assert.Equal(VerdictDecision.Allow, verdict.Decision);
         Assert.Equal("permitted", verdict.Reason);
     }
 
@@ -88,7 +94,7 @@ public sealed class AcsPolicyInMemoryTests
 
         var verdict = Decide(policy);
 
-        Assert.Equal(Decision.Deny, verdict.Decision);
+        Assert.Equal(VerdictDecision.Deny, verdict.Decision);
         Assert.Equal("runtime_error:policy_output_invalid", verdict.Reason);
     }
 
@@ -179,7 +185,7 @@ public sealed class AcsPolicyInMemoryTests
 
             Assert.Equal(diskVerdict.Decision, memoryVerdict.Decision);
             Assert.Equal(diskVerdict.Reason, memoryVerdict.Reason);
-            Assert.Equal(Decision.Allow, memoryVerdict.Decision);
+            Assert.Equal(VerdictDecision.Allow, memoryVerdict.Decision);
         }
         finally
         {
@@ -229,7 +235,7 @@ public sealed class AcsPolicyInMemoryTests
         using var policy = AcsPolicy.ActivateFromMemory(
             ManifestYaml, Bundles("allow", "permitted"));
 
-        Assert.Equal(Decision.Allow, Decide(policy).Decision);
+        Assert.Equal(VerdictDecision.Allow, Decide(policy).Decision);
     }
 
     [Fact]

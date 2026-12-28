@@ -3,6 +3,7 @@
 use super::constants::{ANNOTATOR_TYPE, TYPE_CLASSIFIER, TYPE_ENDPOINT, TYPE_LLM};
 use super::{resolve, ClassifierAnnotator, EndpointAnnotator, LlmAnnotator};
 use crate::{AnnotatorDispatcher, AnnotatorInvocation, JsonValue, Limits, RuntimeError};
+use std::time::Instant;
 
 /// Zero-config annotator dispatcher that routes an annotator invocation to the
 /// matching bundled reference dispatcher based on its declared `type`. Backs the
@@ -29,10 +30,25 @@ impl AnnotatorDispatcher for DefaultAnnotatorDispatcher {
         annotator: &AnnotatorInvocation,
         preliminary_policy_input: &JsonValue,
     ) -> Result<JsonValue, RuntimeError> {
+        self.dispatch_with_deadline(annotator_name, annotator, preliminary_policy_input, None)
+    }
+
+    fn dispatch_with_deadline(
+        &self,
+        annotator_name: &str,
+        annotator: &AnnotatorInvocation,
+        preliminary_policy_input: &JsonValue,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
         ConfiguredAnnotatorDispatcher {
             limits: Limits::default(),
         }
-        .dispatch(annotator_name, annotator, preliminary_policy_input)
+        .dispatch_with_deadline(
+            annotator_name,
+            annotator,
+            preliminary_policy_input,
+            deadline,
+        )
     }
 }
 
@@ -43,18 +59,37 @@ impl AnnotatorDispatcher for ConfiguredAnnotatorDispatcher {
         annotator: &AnnotatorInvocation,
         preliminary_policy_input: &JsonValue,
     ) -> Result<JsonValue, RuntimeError> {
+        self.dispatch_with_deadline(annotator_name, annotator, preliminary_policy_input, None)
+    }
+
+    fn dispatch_with_deadline(
+        &self,
+        annotator_name: &str,
+        annotator: &AnnotatorInvocation,
+        preliminary_policy_input: &JsonValue,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
         match annotator.field(ANNOTATOR_TYPE).and_then(JsonValue::as_str) {
-            Some(TYPE_CLASSIFIER) => {
-                ClassifierAnnotator.dispatch(annotator_name, annotator, preliminary_policy_input)
-            }
-            Some(TYPE_LLM) => LlmAnnotator.with_limits(self.limits).dispatch(
+            Some(TYPE_CLASSIFIER) => ClassifierAnnotator.dispatch_with_deadline(
                 annotator_name,
                 annotator,
                 preliminary_policy_input,
+                deadline,
             ),
-            Some(TYPE_ENDPOINT) => {
-                EndpointAnnotator.dispatch(annotator_name, annotator, preliminary_policy_input)
-            }
+            Some(TYPE_LLM) => LlmAnnotator
+                .with_limits(self.limits)
+                .dispatch_with_deadline(
+                    annotator_name,
+                    annotator,
+                    preliminary_policy_input,
+                    deadline,
+                ),
+            Some(TYPE_ENDPOINT) => EndpointAnnotator.dispatch_with_deadline(
+                annotator_name,
+                annotator,
+                preliminary_policy_input,
+                deadline,
+            ),
             Some(other) => Err(resolve::failed(
                 annotator_name,
                 format!("default annotator dispatcher does not support type '{other}'"),

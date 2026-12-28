@@ -2,6 +2,7 @@
 
 use crate::dispatchers::{constants::*, http, resolve};
 use crate::{AnnotatorDispatcher, AnnotatorInvocation, JsonValue, RuntimeError};
+use std::time::Instant;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EndpointAnnotator;
@@ -18,6 +19,16 @@ impl AnnotatorDispatcher for EndpointAnnotator {
         annotator_name: &str,
         annotator: &AnnotatorInvocation,
         preliminary_policy_input: &JsonValue,
+    ) -> Result<JsonValue, RuntimeError> {
+        self.dispatch_with_deadline(annotator_name, annotator, preliminary_policy_input, None)
+    }
+
+    fn dispatch_with_deadline(
+        &self,
+        annotator_name: &str,
+        annotator: &AnnotatorInvocation,
+        preliminary_policy_input: &JsonValue,
+        deadline: Option<Instant>,
     ) -> Result<JsonValue, RuntimeError> {
         if annotator.field(ANNOTATOR_TYPE).and_then(JsonValue::as_str) != Some(TYPE_ENDPOINT) {
             return Err(resolve::failed(
@@ -39,6 +50,7 @@ impl AnnotatorDispatcher for EndpointAnnotator {
             http::endpoint_payload(policy_target, &annotator.fields),
             None,
             timeout_ms,
+            deadline,
         )?;
         if !output.is_object() {
             return Err(resolve::failed(

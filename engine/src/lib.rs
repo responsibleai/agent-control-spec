@@ -3,19 +3,16 @@
 //! Agent Control Specification: a stateless policy decision runtime
 //! implementing the agent-hooks interceptor contract.
 //!
-//! The interception layer — points, context, verdicts, host
-//! obligations, composition, identity — is defined by
-//! [AGENT-HOOKS-0.1](https://github.com/responsibleai/agent-hooks) and
-//! consumed from the `agent-hooks-sdk` crate. This crate is the policy
-//! plane: manifest binding, policy dispatchers (Cedar, Rego, custom),
-//! annotators, and the normalization of raw policy output into
-//! agent-hooks verdicts. [`AcsInterceptor`] is the integration
-//! surface a host registers with its agent-hooks emitter.
+//! [Agent Hooks](https://github.com/responsibleai/agent-hooks) owns the
+//! host's request and response contract, including composition and
+//! enforcement. This crate owns manifest binding, policy dispatchers
+//! (Cedar, Rego, custom), annotators, and policy output normalization.
+//! New Rust hosts use [`ActivatedPolicy::register_hooks`] with the Agent
+//! Hooks 0.8 emitter. [`AcsInterceptor`] retains the 0.1 contract.
 //!
-//! With the `tokio` feature, and a tokio runtime on the calling thread,
-//! `AcsInterceptor::intercept` evaluates on `tokio::task::spawn_blocking`,
-//! so the emitter's timeout can fire while a slow dispatcher is still
-//! running.
+//! With the `tokio` feature and a Tokio runtime on the calling thread,
+//! emitter integrations offload evaluations so the emitter can time out
+//! while a synchronous dispatcher is still running.
 
 pub type JsonValue = serde_json::Value;
 

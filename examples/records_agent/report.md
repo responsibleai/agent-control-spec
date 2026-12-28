@@ -1,32 +1,25 @@
-# ACS generator report: medical_records_assistant_guardrails
+# Policy notes: medical_records_assistant_guardrails
 
-## Assumptions
+The [.NET records example](README.md) binds the policy to Agent Hooks 0.8.
+Its in-memory tools (`fetch_record` and `export_data`) operate only on
+fixed synthetic records, and the policy and classifiers are sample controls,
+not medical-records security controls.
 
 ### Annotators
-- `input_risk` (classifier) expected labels/outputs: none declared
-- `access_scope` (classifier) expected labels/outputs: none declared
-- `phi_scan` (classifier) expected labels/outputs: none declared
+- `input_risk`: `benign` or `prompt_injection` (a demo phrase match).
+- `access_scope`: `authorized`, `unauthorized`, or `approval_required`.
+- `phi_scan`: `phi_absent` or `phi_present` (the fabricated `DEMO-PHI` marker).
 
 ### JSONPaths
-- `input` policy_target `user_input` at `$.input`
+- `input` policy_target `user_input` at `$.input.content`
+- `pre_model_call` policy_target `model_request` at `$.messages`
 - `pre_tool_call` policy_target `tool_args` at `$.tool_call.args`
   - tool name from `$.tool_call.name`
-- `post_model_call` policy_target `model_response` at `$.model_response`
-- `post_tool_call` policy_target `tool_result` at `$.tool_result`
+- `post_model_call` policy_target `model_response` at `$.response.content`
+- `post_tool_call` policy_target `tool_result` at `$.tool_result.value`
   - tool name from `$.tool_call.name`
-- `output` policy_target `assistant_output` at `$.output`
+- `output` policy_target `assistant_output` at `$.output.content`
 
-### Tools
-- No tools emitted; none were both requested and present in the provided inventory.
-
-## Not statically verified
-
-- Classifier labels and scores match real annotator outputs.
-- Policy intent fully captures the natural-language prompt.
-
-## Warnings
-
-- Default allow behavior is implicit; no unconditional allow rule emitted per instruction.
-- No tool inventory metadata beyond tool names was provided.
-- Requested tools missing from inventory and omitted: {'name': 'fetch_record'}, {'name': 'export_data'}
-- Tool-specific guardrails requested without inventory; manifest tools section omitted.
+`$target` replaces the selected text, preserving the rest of the 0.8
+request payload. The `pre_model_call` rule allows the prepared messages
+without changing them.

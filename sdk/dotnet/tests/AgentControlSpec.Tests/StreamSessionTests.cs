@@ -5,7 +5,9 @@
 // every supported language.
 
 using System.Linq;
+using System.Text.Json;
 using AgentControlSpec;
+using ResponsibleAI.AgentHooks;
 using Xunit;
 
 namespace AgentControlSpec.Tests;
@@ -141,19 +143,87 @@ public sealed class StreamSessionTests
         Assert.Null(session.SafeOffset(StreamTrack.Response));
     }
 
-    [Fact]
-    public void AVerdictFeedsBackWithoutTranslation()
+    [Theory]
+    [InlineData("{decision: allow}", "complete")]
+    [InlineData("{decision: deny, reason: blocked}", "denied")]
+    [InlineData("{decision: deny, reason: blocked, approval: {}}", "denied")]
+    [InlineData("{decision: transform, transform: {path: '$target', value: navy}}", "rewritten")]
+    public void AHookVerdictFeedsBackWithoutLegacyJson(string policyVerdict, string expectedEnd)
     {
+        using var policy = AcsPolicy.ActivateFromMemory($$"""
+            agent_control_specification_version: "0.4.0-alpha.1"
+            policies:
+              gate:
+                type: test
+                verdict: {{policyVerdict}}
+            intervention_points:
+              post_model_call:
+                policy_target: "$.response.content"
+                policy: {id: gate}
+            """);
+        var verdict = policy.Evaluate(new PostModelCallRequest
+        {
+            Timestamp = DateTimeOffset.UnixEpoch,
+            Model = new ModelInfo { Id = "demo" },
+            Response = new ModelResponse
+            {
+                Content = JsonSerializer.SerializeToElement("hello"),
+                ToolCalls = [],
+                FinishReason = "stop",
+            },
+        });
+        if (policyVerdict.Contains("approval", StringComparison.Ordinal))
+            Assert.True(verdict.IsLiftable);
         using var session = new StreamSession(SafetyLevel.Blocking, responseTasks: ["pii"]);
         session.ObserveText(StreamSourceType.ModelGenerated, "hello");
 
-        // Shaped as ActivatedPolicy.Evaluate returns one.
-        session.RecordVerdict(
-            "pii", StreamSourceType.ModelGenerated, 0, 5,
-            """{"decision":"allow","reasons":[]}""");
+        session.RecordVerdict("pii", StreamSourceType.ModelGenerated, 0, 5, verdict);
 
-        Assert.Equal(5, session.Advance(StreamTrack.Response));
-        Assert.Equal(5, session.SafeOffset(StreamTrack.Response));
+        int? released = expectedEnd == "complete" ? 5 : null;
+        Assert.Equal(released, session.Advance(StreamTrack.Response));
+        Assert.Equal(released, session.SafeOffset(StreamTrack.Response));
+        Assert.Equal(expectedEnd, session.Finish().Reason.Kind);
+    }
+
+    [Theory]
+    [InlineData(VerdictDecision.Allow, null)]
+    [InlineData(VerdictDecision.Allow, """{"decision":"deny","reason":"blocked"}""")]
+    [InlineData(VerdictDecision.Allow, """{"decision":"allow","warnings":[{"reason":"runtime_error:invalid"}]}""")]
+    [InlineData(VerdictDecision.Allow, """{"decision":"deny","decision":"allow"}""")]
+    [InlineData(VerdictDecision.Allow, """{"decision":"allow","approval":{}}""")]
+    [InlineData(VerdictDecision.Transform, """{"decision":"transform"}""")]
+    [InlineData(VerdictDecision.Transform, """{"decision":"transform","transform":{"path":"$target","value":"navy"}}""")]
+    public void AnInvalidHookVerdictSettlesWithoutClearing(
+        VerdictDecision decision, string? json)
+    {
+        using var session = new StreamSession(SafetyLevel.Blocking, responseTasks: ["pii", "safety"]);
+        session.ObserveText(StreamSourceType.ModelGenerated, "hello");
+        session.RecordOutcome("pii", StreamSourceType.ModelGenerated, 0, 5, SegmentOutcome.Cleared);
+        var raw = json is null ? default : JsonSerializer.Deserialize<JsonElement>(json);
+        var verdict = new HookVerdict(decision, null, null, [], [], null, false, raw);
+
+        Assert.Throws<AgentControlSpecNativeException>(() =>
+            session.RecordVerdict("safety", StreamSourceType.ModelGenerated, 0, 5, verdict));
+        Assert.Null(session.Advance(StreamTrack.Response));
+        Assert.Null(session.SafeOffset(StreamTrack.Response));
+        Assert.Equal(0, session.Watermark(StreamTrack.Response).Confirmed);
+        Assert.Equal("host_error:verdict_invalid", session.Finish().Reason.Reason);
+    }
+
+    [Fact]
+    public void AHostAuthoredDenyStillWithholdsTheSpan()
+    {
+        using var session = new StreamSession(SafetyLevel.Blocking, responseTasks: ["safety"]);
+        session.ObserveText(StreamSourceType.ModelGenerated, "hello");
+        var raw = JsonSerializer.Deserialize<JsonElement>(
+            """{"decision":"deny","reason":"host_error:interceptor_timeout"}""");
+        var verdict = new HookVerdict(VerdictDecision.Deny, "host_error:interceptor_timeout",
+            null, [], [], null, false, raw);
+
+        session.RecordVerdict("safety", StreamSourceType.ModelGenerated, 0, 5, verdict);
+
+        Assert.Null(session.SafeOffset(StreamTrack.Response));
+        Assert.Equal("denied", session.Finish().Reason.Kind);
     }
 
     [Fact]

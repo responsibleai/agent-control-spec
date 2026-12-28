@@ -21,7 +21,7 @@ use agent_control_spec::{
 use agent_hooks::ctk::{load_vectors, run_vector, Harness, IdentityPair, RunRecord, VectorSetup};
 use agent_hooks::{
     apply_transform_to_ctx, AgentContextBuilder, Decision, EnforcementMode, InterceptionBlocked,
-    InterceptionEmitter, Transform,
+    InterceptionEmitter, SpecVersion, Transform,
 };
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -185,6 +185,10 @@ impl Harness for AcsReferenceHost {
         "agent-control-spec-reference-host"
     }
 
+    fn spec(&self) -> SpecVersion {
+        SpecVersion::V0_1
+    }
+
     fn capabilities(&self) -> Vec<String> {
         // bigint_json is NOT claimed: serde_json coerces beyond-u64
         // vector literals to f64 at load, so this host cannot present
@@ -201,7 +205,7 @@ impl Harness for AcsReferenceHost {
         self.scenario = setup.scenario;
         self.tool_log.clear();
         self.session_counter += 1;
-        let mut emitter = InterceptionEmitter::new(setup.mode, setup.resolver);
+        let mut emitter = InterceptionEmitter::new(self.spec(), setup.mode, setup.resolver);
         emitter.set_composition(setup.composition);
         emitter
             .set_identity_provider(setup.identity_provider)
@@ -229,6 +233,7 @@ impl Harness for AcsReferenceHost {
         }
         self.emitter = Some(emitter);
         self.builder = Some(AgentContextBuilder::new(
+            self.spec(),
             "acs-agent",
             "agent-control-spec-reference-host",
             &format!("sess-{}", self.session_counter),
@@ -697,11 +702,12 @@ async fn acs_interceptor_drives_control_through_an_emitter_session() {
         agent_control_spec::Runtime::new(manifest, Arc::new(NoAnnotators), Arc::new(DemoPolicy))
             .expect("runtime");
 
-    let mut emitter = InterceptionEmitter::new(EnforcementMode::Enforce, None);
+    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
     emitter.register(Box::new(AcsInterceptor::new(runtime)));
 
     // Small transfer with an account identifier: the policy transforms.
-    let mut builder = AgentContextBuilder::new("demo-agent", "acs-tests", "session-1");
+    let mut builder =
+        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
     let mut ctx = builder.pre_tool_call(
         "tc-1",
         "wire_transfer",

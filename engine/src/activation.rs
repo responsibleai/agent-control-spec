@@ -117,9 +117,8 @@ impl ActivatedPolicy {
 
     /// Activates the manifest at `path` against the bundled dispatchers.
     ///
-    /// The zero-config path: bundled annotators, Rego evaluated in
-    /// process, Cedar through the built-in evaluator, `test` policies
-    /// through their embedded verdict.
+    /// The zero-config path uses bundled annotators and the default Rego
+    /// dispatcher. Use [`Self::activate_with`] for other policy engines.
     #[cfg(all(
         feature = "default-dispatchers",
         any(feature = "rego", feature = "opa")
@@ -240,15 +239,38 @@ impl ActivatedPolicy {
         self.points.contains(&point)
     }
 
-    /// This policy version as an agent-hooks [`Interceptor`], for a host
-    /// that drives the runtime through an emitter rather than calling
-    /// [`Self::evaluate`] itself.
+    /// Registers this policy on an Agent Hooks 0.8 emitter builder.
     ///
-    /// Without this the two surfaces would be exclusive: a host on the
-    /// emitter path could not use an activated policy at all, which is
-    /// the path activation exists to make fast. The returned interceptor
-    /// shares this activation, so registering it costs no second load
-    /// and no second compile.
+    /// The binding shares the activation and evaluates at every point.
+    /// Points absent from the manifest deny, so use [`Self::governs`] if
+    /// the host intends to emit only at configured points.
+    ///
+    /// `agent_id` is optional host configuration (required by Cedar), not
+    /// request data. The binding strips `agent` and `envelope.agent` from
+    /// its policy snapshot before setting the trusted ID. Empty and
+    /// whitespace-only IDs are rejected.
+    ///
+    /// Requests with numbers that the engine cannot represent losslessly
+    /// deny with `runtime_error:request_invalid` before dispatch.
+    ///
+    /// With the `tokio` feature on a Tokio runtime, the binding admits up
+    /// to eight blocking evaluations at a time; excess calls deny. If
+    /// the host stops waiting, queued work is aborted and no additional
+    /// dispatcher calls are admitted. The effective binding deadline is
+    /// passed through to the dispatchers. Work that cannot be interrupted
+    /// keeps its slot until the worker returns. Without an active Tokio
+    /// runtime, timed calls deny and untimed calls run inline.
+    pub fn register_hooks(
+        &self,
+        builder: agent_hooks::v08::HookEmitterBuilder,
+        agent_id: Option<&str>,
+    ) -> Result<agent_hooks::v08::HookEmitterBuilder, RuntimeError> {
+        crate::interceptor::register_hooks(self.clone(), builder, agent_id)
+    }
+
+    /// This policy version as a legacy Agent Hooks 0.1 [`agent_hooks::Interceptor`].
+    /// The interceptor shares the activation, without loading or compiling
+    /// the policy again. New hosts should use [`Self::register_hooks`].
     pub fn interceptor(&self) -> crate::AcsInterceptor {
         crate::AcsInterceptor::from_activated(self.clone())
     }

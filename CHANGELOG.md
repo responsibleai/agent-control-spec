@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+- **Agent Hooks 0.8 is the default wire format for new Rust integrations.**
+  Register the policy with `ActivatedPolicy::register_hooks`; no ACS
+  wire-version setting is needed. This path supports whole-target transforms
+  and optional host-configured agent identity. ACS now pins
+  `agent-hooks-sdk` to `0.8.0-beta.1`, a breaking SDK upgrade for Rust hosts.
+  Timed hooks require an active Tokio runtime. The built-in HTTP and
+  in-process Rego dispatchers use the remaining hook budget. When the emitter
+  stops waiting, ACS aborts queued evaluations and stops admitting further
+  dispatch for that call.
+
+## .NET SDK 0.5.0-beta.3
+
+- **Agent Hooks 0.8 is the only .NET wire format.** The bundled native library
+  now emits and validates 0.8 responses, including whole-target transforms,
+  using the published Agent Hooks Rust SDK `0.8.0-beta.1`. JSON numbers that
+  cannot enter the ACS snapshot without rounding fail closed. The
+  `ResponsibleAI.AgentHooks` dependency range remains `[0.8.0-beta.1, 0.9.0-0.0)`.
+- **Breaking (.NET):** The bundled library no longer exports the 0.1
+  evaluation or stream-verdict functions. Pass the 0.8 `HookVerdict` from
+  `ActivatedPolicy.Evaluate` to `StreamSession.RecordVerdict` instead of JSON.
+  A malformed 0.8 verdict settles the stream without clearing any text.
+  There is no 0.1 switch or fallback. To use Agent Hooks 0.1, pin
+  `ResponsibleAI.AgentControlSpec` `0.4.0-beta.1` with its matching native library.
+
+## .NET SDK 0.5.0-beta.2
+
+- NuGet rejected `0.5.0-beta.1` before publication. This release corrects the
+  dependency range without changing the managed hook contract.
+- **Breaking (.NET):** upgrade `ResponsibleAI.AgentHooks` to pure-managed
+  `[0.8.0-beta.1, 0.9.0-0.0)` (spec `0.8`). Replaces the 0.1 `AgentHooks`
+  `IInterceptor`/`Verdict`/`AgentContext` API with `ResponsibleAI.AgentHooks`
+  typed `IInterceptor` per-point hooks, `IHookInterceptor`, and `HookVerdict`.
+  ACS `$target` transforms translate fail-closed into Agent Hooks 0.8
+  whole-target replacements; request-supplied `agent` and `envelope.agent`
+  fields are always stripped on 0.8 request paths and an optional trusted
+  `agentId` parameter supplies host-configured `agent.id` for ACS policy
+  evaluation (including Cedar principal resolution, Rego rules, and
+  `$snap.agent` targets). Manifests expecting 0.1 `agent`/`session`/`sequence`
+  or string `input` fields must update for the 0.8 request shape (or pass
+  `agentId` for `$snap.agent`).
+- **Release pipeline:** publish `ResponsibleAI.AgentControlSpec` on its own
+  `v-dotnet-<version>` tag track without forcing lockstep version bumps on
+  the Rust, Python, and Node packages (which remain on `0.4.0-beta.2` and
+  Agent Hooks `0.1`).
+
 ## 0.4.0-beta.2
 
 - Windows MSVC builds enable Control Flow Guard (CFG). CI tests CFG metadata

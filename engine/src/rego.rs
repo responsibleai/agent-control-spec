@@ -98,6 +98,7 @@
 //!   evaluation and one for warming.
 
 use crate::{
+    limits::remaining_timeout,
     policy::{is_rule_path, rego_adapter_data_paths, InMemoryRegoBundle},
     runtime::PolicyDispatcher,
     JsonValue, PreparedPolicyInvocation, RegoPolicyInvocation, RuntimeError,
@@ -506,7 +507,7 @@ impl RegorusRegoRunner {
         // abandons a thread, and charging that against the budget
         // evaluation fails closed on would let activating one slow policy
         // deny traffic for every other policy sharing the runner.
-        match self.warm_workers.run_with_deadline(timeout, work) {
+        match self.warm_workers.run_with_deadline(timeout, None, work) {
             DeadlineOutcome::Completed(outcome) => outcome.map(|_| ()),
             // Started but did not finish. The policy may not even have
             // loaded, so this leaves it unvalidated by design: evaluation
@@ -540,11 +541,34 @@ impl RegorusRegoRunner {
     }
 
     pub fn evaluate(&self, invocation: &RegoPolicyInvocation) -> Result<JsonValue, RuntimeError> {
+        self.evaluate_with_deadline(invocation, None)
+    }
+
+    fn evaluate_with_deadline(
+        &self,
+        invocation: &RegoPolicyInvocation,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
+        let timeout = self.eval_timeout;
+        let deadline = deadline.map(|end| {
+            Instant::now()
+                .checked_add(timeout)
+                .map_or(end, |local| end.min(local))
+        });
+        let available = move || {
+            let remaining = remaining_timeout(timeout, deadline);
+            if deadline.is_some() && remaining.is_zero() {
+                return Err(RuntimeError::PolicyInvocationFailed(
+                    "Rego evaluation deadline elapsed".into(),
+                ));
+            }
+            Ok(remaining)
+        };
+        let budget = available()?;
         Self::reject_remote_bundle(invocation)?;
         let key = self.cache_key(invocation)?;
         let query = invocation.query.clone();
         let input = invocation.canonical_input.clone();
-        let timeout = self.eval_timeout;
         // Cloned rather than borrowed so that loading the bundle happens
         // INSIDE the deadline: reading and parsing a policy set is disk
         // work that can outlast the timeout on its own, and on a cache
@@ -552,16 +576,22 @@ impl RegorusRegoRunner {
         let loader = self.clone();
 
         let evaluate = move || {
+            available()?;
             let mut engine = (*loader.prepared_engine(key)?).clone();
-            engine.set_execution_timer_config(regorus::utils::limits::ExecutionTimerConfig {
-                limit: timeout,
-                check_interval: NonZeroU32::new(TIMER_CHECK_INTERVAL).unwrap_or(NonZeroU32::MIN),
-            });
             engine.set_input_json(&input).map_err(|err| {
                 RuntimeError::PolicyInvocationFailed(format!(
                     "failed to set Rego policy input: {err}"
                 ))
             })?;
+            let configure_timer = |engine: &mut regorus::Engine| -> Result<Duration, RuntimeError> {
+                let limit = available()?;
+                engine.set_execution_timer_config(regorus::utils::limits::ExecutionTimerConfig {
+                    limit,
+                    check_interval: NonZeroU32::new(TIMER_CHECK_INTERVAL)
+                        .unwrap_or(NonZeroU32::MIN),
+                });
+                Ok(limit)
+            };
             // A manifest query is normally a rule path, and evaluating it
             // as one skips re-parsing the query text on every decision.
             // Over `examples/bank_agent` the parse dominated this call,
@@ -578,6 +608,7 @@ impl RegorusRegoRunner {
                 // authoritative and this is taken only when it succeeds,
                 // rather than deciding between them by inspecting an
                 // error message.
+                let rule_timeout = configure_timer(&mut engine)?;
                 let attempted = Instant::now();
                 match engine.eval_rule(query.clone()) {
                     Ok(value) => return rule_value(value),
@@ -591,12 +622,13 @@ impl RegorusRegoRunner {
                     // elapsed time rather than on what the error says,
                     // because load failures quote bundle paths and Rego
                     // source and cannot be told apart by their text.
-                    Err(err) if !may_retry_after(attempted.elapsed(), timeout) => {
+                    Err(err) if !may_retry_after(attempted.elapsed(), rule_timeout) => {
                         return Err(eval_error(&err))
                     }
                     Err(_) => {}
                 }
             }
+            configure_timer(&mut engine)?;
             let results = engine
                 .eval_query(query, false)
                 .map_err(|err| eval_error(&err))?;
@@ -606,11 +638,11 @@ impl RegorusRegoRunner {
         if !self.hard_deadline {
             return evaluate();
         }
-        match self.workers.run_with_deadline(timeout, evaluate) {
+        match self.workers.run_with_deadline(timeout, deadline, evaluate) {
             DeadlineOutcome::Completed(outcome) => outcome,
             DeadlineOutcome::TimedOut => Err(RuntimeError::PolicyInvocationFailed(format!(
                 "Rego eval exceeded timeout of {} ms",
-                timeout.as_millis()
+                budget.as_millis()
             ))),
             DeadlineOutcome::Unavailable(error) => Err(error),
         }
@@ -713,8 +745,18 @@ impl PolicyDispatcher for RegorusPolicyDispatcher {
     }
 
     fn evaluate(&self, invocation: &PreparedPolicyInvocation) -> Result<JsonValue, RuntimeError> {
+        self.evaluate_with_deadline(invocation, None)
+    }
+
+    fn evaluate_with_deadline(
+        &self,
+        invocation: &PreparedPolicyInvocation,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
         match invocation {
-            PreparedPolicyInvocation::Rego(invocation) => self.runner.evaluate(invocation),
+            PreparedPolicyInvocation::Rego(invocation) => {
+                self.runner.evaluate_with_deadline(invocation, deadline)
+            }
             other => Err(RuntimeError::PolicyInvocationFailed(format!(
                 "Rego policy dispatcher only supports Rego invocations; received {} invocation",
                 other.engine_type()
@@ -897,10 +939,18 @@ impl Worker {
 }
 
 impl WorkerPool {
-    fn run_with_deadline<F>(&self, timeout: Duration, work: F) -> DeadlineOutcome
+    fn run_with_deadline<F>(
+        &self,
+        timeout: Duration,
+        deadline: Option<Instant>,
+        work: F,
+    ) -> DeadlineOutcome
     where
         F: FnOnce() -> Result<JsonValue, RuntimeError> + Send + 'static,
     {
+        if deadline.is_some() && remaining_timeout(timeout, deadline).is_zero() {
+            return DeadlineOutcome::TimedOut;
+        }
         let worker = match self.take_idle() {
             Some(worker) => worker,
             None => match self.spawn_worker() {
@@ -914,7 +964,10 @@ impl WorkerPool {
             ));
         }
 
-        match worker.outcomes.recv_timeout(timeout) {
+        match worker
+            .outcomes
+            .recv_timeout(remaining_timeout(timeout, deadline))
+        {
             Ok(outcome) => {
                 self.release(worker);
                 DeadlineOutcome::Completed(outcome)

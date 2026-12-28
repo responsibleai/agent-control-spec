@@ -22,7 +22,7 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using AgentHooks;
+using ResponsibleAI.AgentHooks;
 
 namespace AgentControlSpec.Bench;
 
@@ -86,7 +86,7 @@ internal static class Program
                     && reason.StartsWith("runtime_error", StringComparison.Ordinal))
                 {
                     Console.Error.WriteLine(
-                        $"{point.ToWireName()} fails closed with '{reason}' before reaching the "
+                        $"{InterceptionPointMetadata.Get(point).WireName} fails closed with '{reason}' before reaching the "
                         + "policy; timing it would measure the error path.");
                     return 1;
                 }
@@ -137,7 +137,7 @@ internal static class Program
             {
                 var us = Time(() => policy.Evaluate(point, context), out _);
                 Console.WriteLine(
-                    $"  {"first Evaluate(" + point.ToWireName() + ")",-36}  {us / 1000.0,9:F3}");
+                    $"  {"first Evaluate(" + InterceptionPointMetadata.Get(point).WireName + ")",-36}  {us / 1000.0,9:F3}");
             }
             Console.WriteLine();
         }
@@ -168,7 +168,7 @@ internal static class Program
 
             all.AddRange(samples);
             Array.Sort(samples);
-            Row(point.ToWireName(), samples);
+            Row(InterceptionPointMetadata.Get(point).WireName, samples);
         }
 
         var pooled = all.ToArray();
@@ -300,9 +300,9 @@ internal static class Program
         Console.WriteLine("  -----------------------------------  -----------  ----------"
             + "  ----------");
         Row("cold: Activate()", cold);
-        Row($"cold: first Evaluate({point.ToWireName()})", coldFirstEval);
+        Row($"cold: first Evaluate({InterceptionPointMetadata.Get(point).WireName})", coldFirstEval);
         Row("warm: cache hit (handle lookup)", hit);
-        Row($"warm: Evaluate({point.ToWireName()})", hitEval);
+        Row($"warm: Evaluate({InterceptionPointMetadata.Get(point).WireName})", hitEval);
         Console.WriteLine("  -----------------------------------  -----------  ----------"
             + "  ----------");
         Console.WriteLine($"  {"acquisition, cold / warm",-35}  {cold.Average() / hit.Average(),10:N0}x");
@@ -390,11 +390,11 @@ internal sealed class Workload
         // second snapshot for a point already covered; one per point
         // keeps the per-point rows comparable.
         var cases = new List<(InterceptionPoint, string)>();
-        foreach (InterceptionPoint point in Enum.GetValues<InterceptionPoint>())
+        foreach (var metadata in InterceptionPointMetadata.All)
         {
-            var path = Path.Combine(snapshotDir, point.ToWireName() + ".json");
+            var path = Path.Combine(snapshotDir, metadata.WireName + ".json");
             if (File.Exists(path))
-                cases.Add((point, File.ReadAllText(path, System.Text.Encoding.UTF8)));
+                cases.Add((metadata.Point, File.ReadAllText(path, System.Text.Encoding.UTF8)));
         }
         return new Workload(cases);
     }

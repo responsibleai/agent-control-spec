@@ -737,6 +737,23 @@ fn rego_dispatcher_recovers_after_a_timed_out_evaluation() {
 }
 
 #[test]
+fn rego_dispatcher_refuses_an_expired_hook_budget() {
+    let dispatcher = RegorusPolicyDispatcher::new();
+    let invocation = rego_invocation("true", None, BTreeMap::new(), json!({}));
+    let error = dispatcher
+        .evaluate_with_deadline(&invocation, Some(Instant::now()))
+        .unwrap_err();
+    assert!(error.detail().contains("deadline elapsed"), "{error}");
+
+    assert_eq!(
+        dispatcher
+            .evaluate_with_deadline(&invocation, Some(Instant::now() + Duration::from_secs(5)))
+            .unwrap(),
+        json!(true)
+    );
+}
+
+#[test]
 fn rego_default_timeout_allows_nontrivial_policy_input() {
     let dir = test_artifact_dir("rego-default-timeout-nontrivial");
     let policy_path = dir.join("nontrivial.rego");

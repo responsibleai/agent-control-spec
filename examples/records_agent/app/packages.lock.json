@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net8.0": {
+      "ResponsibleAI.AgentHooks": {
+        "type": "Transitive",
+        "resolved": "0.8.0-beta.1",
+        "contentHash": "AIZKhe1MKq9y32tCGlvQ/FDdkUimvOgo46N/qiT8mGcfIkcn/dDQ3qmaBJUwhCqTxIADggYIOioRSa1n1ta0Jg=="
+      },
+      "ResponsibleAI.AgentControlSpec": {
+        "type": "Project",
+        "dependencies": {
+          "ResponsibleAI.AgentHooks": "[0.8.0-beta.1, 0.9.0-0.0)"
+        }
+      }
+    }
+  }
+}

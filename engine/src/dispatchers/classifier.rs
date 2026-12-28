@@ -1,12 +1,13 @@
 // Copyright (c) Microsoft. All rights reserved.
 
 use crate::dispatchers::{
-    bundled::{self, HttpTransport, ResolvedClassifierConfig, UreqHttpTransport},
+    bundled::{self, DeadlineHttpTransport, HttpTransport, ResolvedClassifierConfig},
     constants::*,
     http, resolve,
 };
 use crate::{AnnotatorDispatcher, AnnotatorInvocation, JsonValue, RuntimeError};
 use serde_json::json;
+use std::time::Instant;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ClassifierAnnotator;
@@ -48,6 +49,16 @@ impl AnnotatorDispatcher for ClassifierAnnotator {
         annotator: &AnnotatorInvocation,
         preliminary_policy_input: &JsonValue,
     ) -> Result<JsonValue, RuntimeError> {
+        self.dispatch_with_deadline(annotator_name, annotator, preliminary_policy_input, None)
+    }
+
+    fn dispatch_with_deadline(
+        &self,
+        annotator_name: &str,
+        annotator: &AnnotatorInvocation,
+        preliminary_policy_input: &JsonValue,
+        deadline: Option<Instant>,
+    ) -> Result<JsonValue, RuntimeError> {
         if annotator.field(ANNOTATOR_TYPE).and_then(JsonValue::as_str) != Some(TYPE_CLASSIFIER) {
             return Err(resolve::failed(
                 annotator_name,
@@ -61,10 +72,10 @@ impl AnnotatorDispatcher for ClassifierAnnotator {
                 annotator_name,
                 annotator,
                 &policy_target,
-                &UreqHttpTransport,
+                &DeadlineHttpTransport(deadline),
             );
         }
-        dispatch_generic(annotator_name, annotator, policy_target)
+        dispatch_generic(annotator_name, annotator, policy_target, deadline)
     }
 }
 
@@ -72,6 +83,7 @@ fn dispatch_generic(
     annotator_name: &str,
     annotator: &AnnotatorInvocation,
     policy_target: String,
+    deadline: Option<Instant>,
 ) -> Result<JsonValue, RuntimeError> {
     let url = http::required_string_field(annotator_name, &annotator.fields, FIELD_URL)?;
     let input_field = http::optional_string_field(&annotator.fields, FIELD_INPUT_FIELD)
@@ -84,6 +96,7 @@ fn dispatch_generic(
         json!({ input_field: policy_target }),
         api_key,
         timeout_ms,
+        deadline,
     )?;
     match http::optional_string_field(&annotator.fields, FIELD_RESPONSE_FIELD) {
         Some(field) => response.get(field).cloned().ok_or_else(|| {

@@ -1,5 +1,10 @@
 [advisories]
-ignore = []
+ignore = [
+  # Transitive unmaintained advisories with no upstream replacement release yet:
+  # cedar-policy-core and regorus both pull in chrono, and regorus pulls in chrono-tz.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is pulled in transitively by cedar-policy-core and regorus; no upstream replacement yet" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is pulled in transitively by regorus; no upstream replacement yet" },
+]
 
 [licenses]
 version = 2
