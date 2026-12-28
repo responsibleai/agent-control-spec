@@ -209,7 +209,7 @@ def _rule(item: Any) -> RulePlan:
     if decision == "transform":
         if point in {"agent_startup", "agent_shutdown"}:
             raise PlanError(
-                "AGENT-HOOKS-0.1 section 4.3 forbids lifecycle transforms "
+                "Agent Hooks 0.8 forbids lifecycle transforms "
                 "(host_error:transform_target_forbidden)"
             )
         if not effects:

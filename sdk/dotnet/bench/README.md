@@ -16,13 +16,13 @@ LD_LIBRARY_PATH=$PWD/../../target/release \
 
 The workload defaults to `examples/bank_agent`, found by walking up from
 the build output. Pass another example directory as the first argument
-to point it elsewhere; it must contain `manifest.bench.yaml` and a
-`snapshots/<intervention_point>.json` for each point the manifest binds.
+to point it elsewhere; it must contain `manifest.v08.bench.yaml` and a
+`snapshots_v08/<intervention_point>.json` for each point the manifest binds.
 
 The benchmark passes the manifest by absolute path. A manifest names its
 bundle relative to itself, so nothing depends on the working directory.
 
-It uses `manifest.bench.yaml` rather than `manifest.yaml`. Every annotator
+It uses `manifest.v08.bench.yaml` rather than `manifest.yaml`. Every annotator
 type the specification defines calls an HTTP endpoint, so under the
 annotated manifest an evaluation through a binding fails closed at
 annotation before the policy engine is reached: the numbers would be the

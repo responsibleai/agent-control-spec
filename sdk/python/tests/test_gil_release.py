@@ -23,13 +23,9 @@ import pytest
 from agent_control_spec import AcsInterceptor
 
 CONTEXT = {
-    "spec": "AGENT-HOOKS-0.1",
+    "spec": "agent-hooks/0.8",
     "interception_point": "input",
     "timestamp": "2026-01-01T00:00:00Z",
-    "sequence": 0,
-    "agent": {"id": "a", "framework": "test"},
-    "session": {"id": "s"},
-    "target": {"content": "hello", "role": "user"},
     "input": {"content": "hello", "role": "user"},
 }
 

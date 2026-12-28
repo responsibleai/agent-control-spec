@@ -21,9 +21,9 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Protocol, TypeVar, runtime_checkable
 
-from agent_hooks import Verdict
+from agent_control_spec.hooks import HookVerdict
 
-MANAGED_ACTIVATION_API_VERSION = 1
+MANAGED_ACTIVATION_API_VERSION = 2
 _START_TIMEOUT = 240.0
 _CLOSE_TIMEOUT = 30.0
 _T = TypeVar("_T")
@@ -47,8 +47,8 @@ class PolicyEvaluation(Protocol):
     """One complete verdict bound to its policy snapshot and lifetime."""
 
     @property
-    def verdict(self) -> Verdict:
-        """The full native verdict, not an authorization to defer execution."""
+    def verdict(self) -> HookVerdict:
+        """The full native 0.8 verdict, not an authorization to defer execution."""
         ...
 
     def assert_current(self) -> None:
@@ -62,6 +62,18 @@ class AsyncPolicyEvaluator(Protocol):
 
     async def evaluate(
         self, point: str, context: Mapping[str, object]
+    ) -> PolicyEvaluation: ...
+
+
+@runtime_checkable
+class AgentScopedAsyncPolicyEvaluator(AsyncPolicyEvaluator, Protocol):
+    """Optional extension for multi-agent evaluators using trusted host identity."""
+
+    async def evaluate_for_agent(
+        self,
+        agent_id: str | None,
+        point: str,
+        context: Mapping[str, object],
     ) -> PolicyEvaluation: ...
 
 
@@ -105,14 +117,14 @@ def _checked_backend(value: object) -> AsyncPolicyEvaluator:
 
 
 def _check_verdict(value: object) -> None:
-    if not isinstance(value, Verdict):
-        raise ManagedPolicyUsageError("PolicyEvaluation must contain a Verdict")
+    if not isinstance(value, HookVerdict):
+        raise ManagedPolicyUsageError("PolicyEvaluation must contain a HookVerdict")
 
 
 def checked_evaluation(value: object) -> PolicyEvaluation:
     """Reject invalid custom completions before the final synchronous gate."""
     message = (
-        "Managed evaluator must return PolicyEvaluation with a Verdict "
+        "Managed evaluator must return PolicyEvaluation with a HookVerdict "
         "and synchronous assert_current()"
     )
     try:
@@ -410,7 +422,8 @@ def prepare_managed(
     ):
         raise RemotePolicyDependencyError(
             "Remote activation requires a matching "
-            "agent-control-spec-remote-policy with managed activation API 1"
+            f"agent-control-spec-remote-policy with managed activation API "
+            f"{MANAGED_ACTIVATION_API_VERSION}"
         ) from None
     from agent_control_spec_remote_policy.integration import RemotePolicyFileLoader
 

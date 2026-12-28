@@ -18,26 +18,24 @@ from agent_control_spec import (
     ActivatedPolicy,
     AsyncAcsInterceptor,
     AsyncPolicyEvaluator,
+    HookVerdict,
     ManagedPolicyUsageError,
     PolicyEvaluation,
 )
 from agent_control_spec import async_interceptor as interceptor_module
-from agent_hooks import AgentContextBuilder, Verdict
+
+from ._v08_helpers import v08_input
 
 CONFIG = "remote_policy: {test_owned: true}\n"
 
 
 def host_context() -> dict[str, object]:
-    return dict(
-        AgentContextBuilder(agent_id="a", framework="test", session_id="s").input(
-            content="host"
-        )
-    )
+    return dict(v08_input("host"))
 
 
 @dataclass(frozen=True)
 class Completion:
-    verdict: Verdict
+    verdict: HookVerdict
 
     def assert_current(self) -> None:
         pass
@@ -45,7 +43,7 @@ class Completion:
 
 @dataclass(frozen=True)
 class AsyncCheckCompletion:
-    verdict: Verdict
+    verdict: HookVerdict
 
     async def assert_current(self) -> None:
         pass
@@ -60,7 +58,7 @@ class InvalidVerdictCompletion:
 
 class InaccessibleVerdictCompletion:
     @property
-    def verdict(self) -> Verdict:
+    def verdict(self) -> HookVerdict:
         raise AttributeError("unavailable test verdict")
 
     def assert_current(self) -> None:
@@ -69,7 +67,7 @@ class InaccessibleVerdictCompletion:
 
 @dataclass(frozen=True)
 class DisguisedAsyncCompletion:
-    verdict: Verdict
+    verdict: HookVerdict
 
     def assert_current(self) -> object:
         async def invalid_async_assertion() -> None:
@@ -82,7 +80,7 @@ class Evaluator:
     async def evaluate(
         self, point: str, context: Mapping[str, object]
     ) -> PolicyEvaluation:
-        return Completion(Verdict.from_wire({"decision": "allow"}))
+        return Completion(HookVerdict.from_wire({"decision": "allow"}))
 
 
 class Loader:
@@ -275,11 +273,11 @@ def test_concurrent_owner_claim_is_atomic(tmp_path: Path) -> None:
     [
         None,
         object(),
-        Verdict.from_wire({"decision": "allow"}),
-        AsyncCheckCompletion(Verdict.from_wire({"decision": "allow"})),
+        HookVerdict.from_wire({"decision": "allow"}),
+        AsyncCheckCompletion(HookVerdict.from_wire({"decision": "allow"})),
         InvalidVerdictCompletion(),
         InaccessibleVerdictCompletion(),
-        DisguisedAsyncCompletion(Verdict.from_wire({"decision": "allow"})),
+        DisguisedAsyncCompletion(HookVerdict.from_wire({"decision": "allow"})),
     ],
 )
 def test_invalid_custom_completion_is_a_typed_contract_error(
@@ -389,7 +387,7 @@ def test_retained_evaluation_keeps_loader_until_actual_exit_and_allows_drain_ret
                 await release.wait()
             except asyncio.CancelledError:
                 await release.wait()
-            return Completion(Verdict.from_wire({"decision": "allow"}))
+            return Completion(HookVerdict.from_wire({"decision": "allow"}))
 
         monkeypatch.setattr(loader.evaluator, "evaluate", noncooperative)
         monkeypatch.setattr(interceptor_module, "_MANAGED_DRAIN_TIMEOUT", 0.02)
@@ -408,5 +406,23 @@ def test_retained_evaluation_keeps_loader_until_actual_exit_and_allows_drain_ret
             assert result.reason == "runtime_error:acs_async_closed"
             await control.aclose()
         assert loader.exits == 1 and control.in_flight == 0
+
+    asyncio.run(scenario())
+
+
+def test_pinned_agent_id_cannot_be_overridden_per_call(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        path = tmp_path / "remote.yaml"
+        path.write_text(CONFIG, encoding="utf-8", newline="\n")
+        loader = Loader()
+        policy = ActivatedPolicy.activate(
+            str(path), remote_loader=loader, agent_id="agent-a"
+        )
+        async with AsyncAcsInterceptor(policy) as control:
+            assert (
+                await control.intercept(host_context(), agent_id="agent-a")
+            ).decision.value == "allow"
+            with pytest.raises(ValueError, match="disagrees"):
+                await control.intercept(host_context(), agent_id="agent-b")
 
     asyncio.run(scenario())

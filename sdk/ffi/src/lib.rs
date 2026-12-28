@@ -35,7 +35,6 @@ use agent_control_spec::{
     ActivatedPolicy, EvaluationResult, InMemoryRegoBundle, InterceptionPoint, Limits, Manifest,
     Runtime, RuntimeError, SUPPORTED_VERSIONS,
 };
-use agent_hooks::v08;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -470,37 +469,23 @@ fn write_hook_response(
     evaluate: impl FnOnce(Value) -> EvaluationResult,
     err_out: *mut *mut c_char,
 ) -> *mut c_char {
-    let request = match v08::Json::from_raw_str(context) {
-        Ok(request) => request,
-        Err(e) => {
-            set_err(err_out, format!("invalid context_json: {e}"));
+    let prepared = match wire::parse_hook_request(context, point) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            set_err(err_out, err.to_string());
             return std::ptr::null_mut();
         }
     };
-    if !request.as_raw_str().starts_with('{') {
-        set_err(err_out, "context_json must be a JSON object".into());
-        return std::ptr::null_mut();
-    }
-    let response = match request.to_value() {
-        Ok(snapshot) => {
-            let Some(point) = point
-                .or_else(|| snapshot.get("interception_point").and_then(Value::as_str))
-                .and_then(v08::InterceptionPoint::from_wire)
-            else {
-                set_err(
-                    err_out,
-                    "expected an Agent Hooks 0.8 interception point".into(),
-                );
-                return std::ptr::null_mut();
-            };
-            wire::serialize_hook_response(point, evaluate(snapshot), request.as_raw_str())
-        }
-        Err(e) => wire::serialize_invalid_hook_request(e.message()),
-    };
+    let response = wire::evaluate_hook_request(
+        prepared,
+        wire::HookIdentity::PreserveCallerPrepared,
+        wire::MissingPointBehavior::BoundaryError,
+        |_point, snapshot| evaluate(snapshot),
+    );
     match response {
         Ok(json) => to_c_string(json, err_out),
-        Err(e) => {
-            set_err(err_out, format!("verdict serialization failed: {e}"));
+        Err(err) => {
+            set_err(err_out, err.to_string());
             std::ptr::null_mut()
         }
     }
@@ -509,8 +494,9 @@ fn write_hook_response(
 /// Evaluate an ACS context snapshot for an Agent Hooks 0.8 point and return
 /// `{ "verdict": ... }` with any whole-target replacement. The snapshot
 /// must name the point; callers own validation of the original hook request.
-/// A snapshot with numbers that cannot be evaluated losslessly returns a
-/// `runtime_error:request_invalid` deny without calling a dispatcher.
+/// A snapshot with integral numbers outside `i64::MIN..=u64::MAX` (in any
+/// spelling) or non-integral floats that cannot round-trip losslessly in `f64`
+/// returns a `runtime_error:request_invalid` deny without calling a dispatcher.
 ///
 /// # Safety
 /// `handle` must be live; `context_json` must be a valid NUL-terminated
@@ -2770,14 +2756,39 @@ intervention_points:
             assert_eq!(verdict["reason"], "runtime_error:policy_output_invalid");
             assert!(!verdict.contains_key("transform") && !verdict.contains_key("approval"));
 
-            let unbound =
-                acs_policy_evaluate_v08(handle, c"input".as_ptr(), ctx.as_ptr(), &mut err);
+            let unbound_input = c"{\"input\":{\"role\":\"user\",\"content\":\"hi\"}}";
+            let unbound = acs_policy_evaluate_v08(
+                handle,
+                c"input".as_ptr(),
+                unbound_input.as_ptr(),
+                &mut err,
+            );
             let response = take_response(unbound, err);
             let response: Value = serde_json::from_str(&response).unwrap();
             assert_eq!(response["verdict"]["decision"], "deny");
             assert_eq!(
                 response["verdict"]["reason"],
                 "runtime_error:intervention_point_unknown"
+            );
+
+            // Point mismatch fails closed with runtime_error:request_invalid.
+            let mismatch =
+                acs_policy_evaluate_v08(handle, c"input".as_ptr(), ctx.as_ptr(), &mut err);
+            let response: Value = serde_json::from_str(&take_response(mismatch, err)).unwrap();
+            assert_eq!(response["verdict"]["decision"], "deny");
+            assert_eq!(
+                response["verdict"]["reason"],
+                "runtime_error:request_invalid"
+            );
+
+            // Non-0.8 spec fails closed with runtime_error:request_invalid.
+            let legacy_spec = c"{\"spec\":\"agent-hooks/0.1\",\"interception_point\":\"output\",\"output\":{\"content\":\"hi\"}}";
+            let bad_spec = acs_policy_evaluate_v08(handle, point, legacy_spec.as_ptr(), &mut err);
+            let response: Value = serde_json::from_str(&take_response(bad_spec, err)).unwrap();
+            assert_eq!(response["verdict"]["decision"], "deny");
+            assert_eq!(
+                response["verdict"]["reason"],
+                "runtime_error:request_invalid"
             );
 
             let duplicate = c"{\"output\":{},\"output\":{}}";

@@ -120,7 +120,7 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/acs-core-only/bin/python" \
             --require-hashes -r "$RUNNER_TEMP/acs-core-only.lock"
           "$RUNNER_TEMP/acs-core-only/bin/python" -I -c \
-            "import importlib.util; import agent_control_spec; assert all(importlib.util.find_spec(name) is None for name in ('httpx', 'yaml', 'azure', 'aiohttp', 'agent_control_spec_remote_policy', 'agent_control_spec.remote_policy'))"
+            "import importlib.util; import agent_control_spec; assert all(importlib.util.find_spec(name) is None for name in ('agent_hooks', 'httpx', 'yaml', 'azure', 'aiohttp', 'agent_control_spec_remote_policy', 'agent_control_spec.remote_policy'))"
           uv pip check --python "$RUNNER_TEMP/acs-core-only/bin/python"
           uv venv "$RUNNER_TEMP/acs-polling-no-cloud"
           printf '%s\n' "$ACS_CORE_WHEEL" "$ACS_REMOTE_POLICY_WHEEL" |
@@ -142,10 +142,13 @@ jobs:
           python -c "import pathlib, agent_control_spec_generator as g; assert pathlib.Path('generator').resolve() not in pathlib.Path(g.__file__).resolve().parents"
       - name: Test documentation with the checkout build
         run: python -m unittest discover -s examples/python_composition -v
-      - name: Test documentation with the published Python packages
+      - name: Test documentation with the built Python wheel
+        # Re-point back to `examples/python_composition/requirements.txt` once
+        # the first Agent Hooks 0.8 `agent-control-spec` wheel is published on
+        # PyPI (see RELEASING.md); 0.4.0b1 on PyPI speaks Agent Hooks 0.1.
         run: |
           python -m venv "$RUNNER_TEMP/acs-docs"
-          "$RUNNER_TEMP/acs-docs/bin/python" -m pip install -r examples/python_composition/requirements.txt
+          "$RUNNER_TEMP/acs-docs/bin/python" -m pip install "$ACS_CORE_WHEEL"
           "$RUNNER_TEMP/acs-docs/bin/python" -m pip check
           "$RUNNER_TEMP/acs-docs/bin/python" -m unittest discover -s examples/python_composition -v
 
@@ -197,9 +200,9 @@ jobs:
         # dependencies rather than from requirements-dev.lock (which is
         # compiled --universal and would install here too); the Rust side
         # stays pinned via [tool.maturin] locked=true. The toolchain
-        # installed above builds sdk/python itself. agent-hooks-sdk 0.1.0b2
-        # ships wheels for Linux, macOS and Windows, so nothing builds it
-        # from the sdist.
+        # installed above builds sdk/python itself (including the bundled
+        # Rust agent-hooks-sdk 0.8 schema layer; no separate Python
+        # agent-hooks-sdk package is required).
         shell: bash
         run: |
           uv pip install --system ./sdk/python "./sdk/remote-policy/python[azure]" ./generator pytest==9.1.1

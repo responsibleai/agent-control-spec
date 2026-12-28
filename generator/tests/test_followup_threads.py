@@ -10,8 +10,7 @@ from agent_control_spec_generator import (
     StubLanguageModel,
 )
 from agent_control_spec_generator.conditions import inspect_conditions
-from agent_hooks import AgentContextBuilder
-from conftest import minimal_plan
+from conftest import V08ContextBuilder, minimal_plan
 
 
 @pytest.mark.parametrize(
@@ -70,7 +69,7 @@ def test_explicit_binary_subtraction_preserves_normal_runtime_verdicts():
             result.slug: {"modules": {"policy.rego": result.rego}},
         },
     )
-    builder = AgentContextBuilder(agent_id="a", framework="test", session_id="s")
+    builder = V08ContextBuilder()
     denied = policy.evaluate("input", builder.input(content="a secret"))
     allowed = policy.evaluate("input", builder.input(content="public"))
     assert (denied.decision.value, denied.reason) == ("deny", "secret")

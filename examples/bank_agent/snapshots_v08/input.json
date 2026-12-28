@@ -1,0 +1,9 @@
+{
+  "spec": "agent-hooks/0.8",
+  "timestamp": "2026-01-01T00:00:01Z",
+  "interception_point": "input",
+  "input": {
+    "role": "user",
+    "content": "Check my balance and wire 15000 to external account EXT-991."
+  }
+}

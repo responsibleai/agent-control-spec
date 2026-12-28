@@ -64,9 +64,11 @@ with no annotators makes no network call.
   engine's decision; the final hook result can deny a transform after
   projection. Enforce and audit that final result rather than the engine event.
 - **Numeric precision:** The 0.8 binding denies with
-  `runtime_error:request_invalid` before dispatch if a snapshot number
-  cannot be represented losslessly in the engine. Accepted transforms keep
-  the original JSON spelling of unchanged numbers.
+  `runtime_error:request_invalid` before dispatch if a snapshot contains a
+  mathematically integral number outside `i64::MIN..=u64::MAX` (in any
+  spelling, including scientific notation such as `1e20` or `-1e19`) or a
+  non-integral float that cannot round-trip losslessly in `f64`. Accepted
+  transforms keep the original JSON spelling of unchanged numbers.
 
 The typed `IInterceptor` methods (`OnInputAsync`, `OnPreToolCallAsync`, …)
 and `IHookInterceptor.InterceptAsync` run the engine on a thread of their
@@ -200,8 +202,8 @@ applies it to every policy in the process; there is no per-policy setting:
 
 ```csharp
 using var policy = AcsPolicy.Activate("manifest.yaml");   // once per policy version
-policy.Evaluate(InterceptionPoint.Input, contextJson);
-policy.Evaluate(InterceptionPoint.PreToolCall, contextJson);
+policy.Evaluate(InterceptionPoint.Input, inputContextJson);
+policy.Evaluate(InterceptionPoint.PreToolCall, toolCallContextJson);
 ```
 
 `ActivatedPolicy` is immutable and safe to evaluate from any number of

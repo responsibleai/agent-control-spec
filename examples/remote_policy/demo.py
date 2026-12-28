@@ -15,7 +15,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
+from agent_control_spec import (
+    AGENT_HOOKS_SPEC,
+    ActivatedPolicy,
+    AsyncAcsInterceptor,
+    HookVerdict,
+)
 from agent_control_spec_remote_policy import (
     RemotePolicyClient,
     RemotePolicyFileLoader,
@@ -34,12 +39,6 @@ from agent_control_spec_remote_policy.poller import (
     PolicyValidationError,
     PollerConfig,
     decode_json,
-)
-from agent_hooks import (
-    AgentContextBuilder,
-    InterceptionBlocked,
-    InterceptionEmitter,
-    Verdict,
 )
 
 _EXAMPLE = Path(__file__).resolve().parent
@@ -68,16 +67,19 @@ class Evaluation:
 
 
 def _refund_context(agent_id: str, amount: float) -> dict[str, JsonValue]:
-    builder = AgentContextBuilder(
-        agent_id=agent_id, framework="remote-policy-example", session_id="local"
-    )
+    _ = agent_id  # Agent Hooks 0.8 treats request-carried agent identity as untrusted.
     context = decode_json(
         json.dumps(
-            builder.pre_tool_call(
-                call_id="inert-refund",
-                name="issue_refund",
-                args={"order_id": "example-order", "amount": amount},
-            ),
+            {
+                "spec": AGENT_HOOKS_SPEC,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "interception_point": "pre_tool_call",
+                "tool_call": {
+                    "id": "inert-refund",
+                    "name": "issue_refund",
+                    "args": {"order_id": "example-order", "amount": amount},
+                },
+            },
             allow_nan=False,
         ).encode("utf-8")
     )
@@ -86,7 +88,7 @@ def _refund_context(agent_id: str, amount: float) -> dict[str, JsonValue]:
     return context
 
 
-def _refund_evaluation(verdict: Verdict) -> Evaluation:
+def _refund_evaluation(verdict: HookVerdict) -> Evaluation:
     if (verdict.reason or "").startswith("runtime_error:"):
         raise PolicyUnavailable("Native policy evaluation failed closed")
     decision = verdict.decision.value
@@ -256,17 +258,14 @@ async def managed_demo(
     policy = ActivatedPolicy.activate(str(path), remote_loader=loader)
     ledger: list[dict[str, JsonValue]] = []
     async with AsyncAcsInterceptor(policy) as control:
-        # agent-hooks b2 annotates sync Interceptor but supports async at runtime.
-        emitter = InterceptionEmitter(timeout=15).register(control, control.name)  # pyright: ignore[reportArgumentType]
         for agent_id in agent_ids:
-            try:
-                outcome = await emitter.emit(_refund_context(agent_id, 75))
-            except InterceptionBlocked as blocked:
-                result = _refund_evaluation(blocked.result.verdict)
-            else:
-                result = _refund_evaluation(outcome.record.verdict)
-                if result.decision == "allow":
-                    ledger.append({"agent_id": agent_id, "amount": 75})
+            verdict = await asyncio.wait_for(
+                control.intercept(_refund_context(agent_id, 75), agent_id=agent_id),
+                timeout=15,
+            )
+            result = _refund_evaluation(verdict)
+            if result.decision == "allow":
+                ledger.append({"agent_id": agent_id, "amount": 75})
             print(f"{agent_id}: decision={result.decision}")
         print(f"Managed interceptor; executed inert refunds: {len(ledger)}")
         if watch_seconds:

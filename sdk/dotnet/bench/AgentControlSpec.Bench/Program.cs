@@ -65,19 +65,20 @@ internal static class Program
         // annotated manifest is exactly how this benchmark previously
         // came to time the annotation error path while printing
         // plausible numbers.
-        string Manifest = Path.Combine(exampleDir, "manifest.bench.yaml");
+        const string BenchAgentId = "bank-agent-bench";
+        string Manifest = Path.Combine(exampleDir, "manifest.v08.bench.yaml");
 
-        var workload = Workload.Load(Path.Combine(exampleDir, "snapshots"));
+        var workload = Workload.Load(Path.Combine(exampleDir, "snapshots_v08"));
         if (workload.Count == 0)
         {
-            Console.Error.WriteLine($"no usable snapshots under {exampleDir}/snapshots");
+            Console.Error.WriteLine($"no usable snapshots under {exampleDir}/snapshots_v08");
             return 1;
         }
 
         // Refuses to report numbers for work that never reached the
         // policy: an evaluation that fails closed before Rego runs costs
         // about a tenth of a real decision.
-        using (var probe = AcsPolicy.Activate(Manifest))
+        using (var probe = AcsPolicy.Activate(Manifest, BenchAgentId))
         {
             foreach (var (point, context) in workload.Cases)
             {
@@ -104,14 +105,14 @@ internal static class Program
             + $"{MeasuredPerPoint} per intervention point");
         Console.WriteLine();
 
-        ColdStart(Manifest, workload);
-        var policy = AcsPolicy.Activate(Manifest);
+        ColdStart(Manifest, BenchAgentId, workload);
+        var policy = AcsPolicy.Activate(Manifest, BenchAgentId);
         using (policy)
         {
             WarmLatency(policy, workload);
             Throughput(policy, workload);
         }
-        ActivationVsCacheHit(Manifest, workload);
+        ActivationVsCacheHit(Manifest, BenchAgentId, workload);
 
         return 0;
     }
@@ -122,9 +123,9 @@ internal static class Program
     //    the JIT and the page cache are warm and these are lower than a
     //    host's true first call.
     // ---------------------------------------------------------------
-    private static void ColdStart(string manifest, Workload workload)
+    private static void ColdStart(string manifest, string agentId, Workload workload)
     {
-        var activateUs = Time(() => AcsPolicy.Activate(manifest), out var policy);
+        var activateUs = Time(() => AcsPolicy.Activate(manifest, agentId), out var policy);
         using (policy)
         {
             Console.WriteLine("Cold start (after the reachability probe)");
@@ -259,7 +260,7 @@ internal static class Program
     //    the .NET side is already warm — which is what "cold, first
     //    Evaluate" is. Read it against the "warm cache hit" Evaluate row.
     // ---------------------------------------------------------------
-    private static void ActivationVsCacheHit(string manifest, Workload workload)
+    private static void ActivationVsCacheHit(string manifest, string agentId, Workload workload)
     {
         var (point, context) = workload.Cases[0];
 
@@ -267,12 +268,12 @@ internal static class Program
         var coldFirstEval = new double[ColdActivations];
         for (var i = 0; i < ColdActivations; i++)
         {
-            cold[i] = Time(() => AcsPolicy.Activate(manifest), out var policy);
+            cold[i] = Time(() => AcsPolicy.Activate(manifest, agentId), out var policy);
             coldFirstEval[i] = Time(() => policy.Evaluate(point, context), out _);
             policy.Dispose();
         }
 
-        var cache = new PolicyCache();
+        var cache = new PolicyCache(agentId);
         for (var i = 0; i < 10_000; i++)
             cache.Get(manifest).Evaluate(point, context);
 
@@ -354,13 +355,17 @@ internal static class Program
 /// </summary>
 internal sealed class PolicyCache : IDisposable
 {
+    private readonly string? _agentId;
     private readonly ConcurrentDictionary<string, Lazy<ActivatedPolicy>> _entries = new();
+
+    public PolicyCache(string? agentId = null) => _agentId = agentId;
 
     public ActivatedPolicy Get(string manifestPath) =>
         _entries.GetOrAdd(
             manifestPath,
             path => new Lazy<ActivatedPolicy>(
-                () => AcsPolicy.Activate(path), LazyThreadSafetyMode.ExecutionAndPublication))
+                () => AcsPolicy.Activate(path, _agentId),
+                LazyThreadSafetyMode.ExecutionAndPublication))
             .Value;
 
     public void Dispose()

@@ -178,9 +178,9 @@ def read_versions(root: Path | None = None) -> dict[str, str]:
         (base / "generator/pyproject.toml").read_text(encoding="utf-8")
     )["project"]
     versions["generator/pyproject.toml"] = generator["version"]
-    # alpha.4 is the first SDK release containing the public authoring helper.
-    assert "agent-control-spec>=0.4.0a4,<0.5" in generator["dependencies"], (
-        "generator SDK floor must name the first authoring-enabled SDK (0.4.0a4)"
+    assert floor in generator["dependencies"], (
+        f"generator package must require {floor}: it imports Agent Hooks 0.8 "
+        "wire helpers and agent_id activation from the matching core release"
     )
 
     pkg = json.loads((base / "sdk/node/package.json").read_text(encoding="utf-8"))

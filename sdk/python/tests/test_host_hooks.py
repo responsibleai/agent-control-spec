@@ -29,7 +29,8 @@ from agent_control_spec import (
     validate_artifacts,
     validate_manifest_detailed,
 )
-from agent_hooks import AgentContextBuilder
+
+from ._v08_helpers import V08ContextBuilder
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 DEFAULT_MANIFEST = str(FIXTURES / "manifest.yaml")
@@ -37,8 +38,8 @@ SHARED_FIXTURES = pathlib.Path(__file__).parents[3] / "fixtures"
 PINNED_PROMPT_MANIFEST = str(SHARED_FIXTURES / "pinned-prompt.yaml")
 
 
-def _builder() -> AgentContextBuilder:
-    return AgentContextBuilder(agent_id="a", framework="test", session_id="s")
+def _builder() -> V08ContextBuilder:
+    return V08ContextBuilder()
 
 
 # ---------------------------------------------------------------------

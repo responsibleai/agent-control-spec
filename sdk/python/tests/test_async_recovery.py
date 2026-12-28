@@ -11,15 +11,13 @@ from agent_control_spec import (
     AsyncAcsInterceptor,
     AsyncAcsLoopMismatchError,
 )
-from agent_hooks import AgentContextBuilder, InterceptionEmitter
 
 from ._async_helpers import BUNDLES, MANIFEST, until
+from ._v08_helpers import v08_input
 
 
 def context():
-    return AgentContextBuilder(agent_id="a", framework="test", session_id="s").input(
-        content="recovery"
-    )
+    return v08_input("recovery")
 
 
 def policy():
@@ -33,7 +31,7 @@ def test_idle_pool_is_joined_after_owner_loop_is_gone(async_recovery):
     adapter = AsyncAcsInterceptor(policy())
 
     async def use():
-        await InterceptionEmitter().register(adapter).emit(context())
+        assert (await adapter.intercept(context())).decision.value == "allow"
 
     asyncio.run(use())
     threads = list(adapter._executor._threads)
@@ -66,8 +64,8 @@ def test_close_before_first_async_use():
     adapter.close()
 
     async def run():
-        result = await InterceptionEmitter().register(adapter).emit_unchecked(context())
-        assert result.verdict.reason == "runtime_error:acs_async_closed"
+        result = await adapter.intercept(context())
+        assert result.reason == "runtime_error:acs_async_closed"
         await adapter.aclose()
 
     asyncio.run(run())
@@ -112,13 +110,9 @@ def test_recovery_waits_for_native_completion_and_survives_awaiter_cancel(
         monkeypatch.setattr(_evaluation._native, "policy_evaluate", evaluate)
 
     async def owner():
-        result = (
-            await InterceptionEmitter(timeout=0.1)
-            .register(adapter)
-            .emit_unchecked(context())
-        )
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(adapter.intercept(context()), timeout=0.1)
         assert entered.is_set()
-        assert result.verdict.reason == "host_error:interceptor_timeout"
         assert adapter.in_flight == 1
 
     async def recover():
@@ -178,10 +172,9 @@ def test_abandoned_waiter_is_discarded_only_after_workers_finish():
     adapter = AsyncAcsInterceptor(activated, max_concurrency=1, on_saturation="wait")
 
     async def owner():
-        emitter = InterceptionEmitter(timeout=None).register(adapter)
-        running = asyncio.create_task(emitter.emit(context()))
+        running = asyncio.create_task(adapter.intercept(context()))
         await until(entered.is_set)
-        waiting = asyncio.create_task(emitter.emit(context()))
+        waiting = asyncio.create_task(adapter.intercept(context()))
         await until(lambda: adapter.waiting == 1)
         # asyncio.run cancels both tasks, but the native call survives.
         return running, waiting

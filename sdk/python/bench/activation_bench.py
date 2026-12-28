@@ -6,9 +6,9 @@ Run it with::
 
     python sdk/python/bench/activation_bench.py
 
-Workload: ``examples/bank_agent`` — the real Rego bundle, the committed
-snapshots, all eight intervention points. It runs against
-``manifest.bench.yaml``, the annotator-free variant of the example
+Workload: ``examples/bank_agent`` — the Agent Hooks 0.8 Rego bundle, the
+committed 0.8 snapshots, all eight intervention points. It runs against
+``manifest.v08.bench.yaml``, the annotator-free 0.8 variant of the example
 manifest: every annotator type calls an HTTP endpoint, which a
 zero-config binding cannot serve, so under ``manifest.yaml`` every
 evaluation would fail closed at annotation and this would time the error
@@ -55,7 +55,9 @@ POINTS = (
 )
 
 BANK_AGENT = pathlib.Path(__file__).resolve().parents[3] / "examples" / "bank_agent"
-MANIFEST = str(BANK_AGENT / "manifest.bench.yaml")
+MANIFEST = str(BANK_AGENT / "manifest.v08.bench.yaml")
+SNAPSHOT_DIR = BANK_AGENT / "snapshots_v08"
+BENCH_AGENT_ID = "bank-agent-bench"
 
 
 def us(nanoseconds: float) -> float:
@@ -85,8 +87,7 @@ def main() -> None:
     from agent_control_spec import ActivatedPolicy
 
     snapshots = [
-        json.loads((BANK_AGENT / "snapshots" / f"{point}.json").read_text())
-        for point in POINTS
+        json.loads((SNAPSHOT_DIR / f"{point}.json").read_text()) for point in POINTS
     ]
 
     # Refuses to report numbers for work that never reached the policy.
@@ -94,7 +95,7 @@ def main() -> None:
     # failing annotation, costs about a tenth of a real decision, and this
     # benchmark family has already once timed exactly that while printing
     # plausible figures.
-    probe = ActivatedPolicy.activate(MANIFEST)
+    probe = ActivatedPolicy.activate(MANIFEST, agent_id=BENCH_AGENT_ID)
     for point, snapshot in zip(POINTS, snapshots):
         reason = probe.evaluate(point, snapshot).reason
         if reason is not None and reason.startswith("runtime_error"):
@@ -108,7 +109,7 @@ def main() -> None:
     # activation and eight probe evaluations would inflate this by about
     # 2.7x, and every figure derived from it with it.
     started = time.perf_counter_ns()
-    policy = ActivatedPolicy.activate(MANIFEST)
+    policy = ActivatedPolicy.activate(MANIFEST, agent_id=BENCH_AGENT_ID)
     cold_activation_ns = time.perf_counter_ns() - started
 
     started = time.perf_counter_ns()
@@ -123,7 +124,7 @@ def main() -> None:
     repeat_activations = []
     for _ in range(REPEAT_ACTIVATIONS):
         started = time.perf_counter_ns()
-        ActivatedPolicy.activate(MANIFEST)
+        ActivatedPolicy.activate(MANIFEST, agent_id=BENCH_AGENT_ID)
         repeat_activations.append(time.perf_counter_ns() - started)
     repeat_activations.sort()
 

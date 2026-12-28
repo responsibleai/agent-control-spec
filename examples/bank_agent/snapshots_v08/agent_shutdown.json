@@ -1,0 +1,11 @@
+{
+  "spec": "agent-hooks/0.8",
+  "timestamp": "2026-01-01T00:00:07Z",
+  "interception_point": "agent_shutdown",
+  "summary": {
+    "reason": "completed",
+    "tool_calls": 2,
+    "errors": 0,
+    "blocked_actions": ["wire_transfer"]
+  }
+}

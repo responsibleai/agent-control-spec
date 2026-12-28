@@ -30,3 +30,8 @@ def parse_rego_ast(source: str) -> list[dict[str, Any]]:
         return json.loads(_native.parse_rego_ast(source))
     except RecursionError:
         raise ValueError("Rego authoring AST exceeds Python's nesting limit") from None
+
+
+def validate_transform_path(path: str) -> None:
+    """Validate a policy-internal ``$target`` transform path with the engine parser."""
+    _native.validate_transform_path(path)

@@ -13,7 +13,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from agent_control_spec import ActivatedPolicy
+from agent_control_spec import AGENT_HOOKS_SPEC, ActivatedPolicy
 from agent_control_spec_remote_policy.http import HttpPolicySource
 from agent_control_spec_remote_policy.poller import (
     JsonValue,
@@ -23,7 +23,6 @@ from agent_control_spec_remote_policy.poller import (
     decode_json,
     validate_acs_artifacts,
 )
-from agent_hooks import AgentContextBuilder
 
 from examples.remote_policy import demo
 from examples.remote_policy.server import PolicyServer
@@ -47,16 +46,20 @@ def test_benign_contract_evaluates_in_real_engine() -> None:
     manifest = envelope["manifest"]
     assert isinstance(manifest, str)
     bundles = validate_acs_artifacts(manifest, envelope["bundles"])
-    policy = ActivatedPolicy.from_memory(manifest, bundles)
-    builder = AgentContextBuilder(agent_id="agent0", framework="test", session_id="s")
+    policy = ActivatedPolicy.from_memory(manifest, bundles, agent_id="agent0")
     for amount, expected in ((75, "allow"), (150, "deny")):
         context = decode_json(
             json.dumps(
-                builder.pre_tool_call(
-                    call_id="real-engine",
-                    name="issue_refund",
-                    args={"order_id": "example-order", "amount": amount},
-                )
+                {
+                    "spec": AGENT_HOOKS_SPEC,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "interception_point": "pre_tool_call",
+                    "tool_call": {
+                        "id": "real-engine",
+                        "name": "issue_refund",
+                        "args": {"order_id": "example-order", "amount": amount},
+                    },
+                }
             ).encode("utf-8")
         )
         assert isinstance(context, dict)

@@ -10,8 +10,8 @@
 // with nothing left to set up. That is what this surface is.
 //
 //     using var policy = AcsPolicy.Activate("manifest.yaml");
-//     policy.Evaluate(InterceptionPoint.Input, contextJson);
-//     policy.Evaluate(InterceptionPoint.PreToolCall, contextJson);
+//     policy.Evaluate(InterceptionPoint.Input, inputContextJson);
+//     policy.Evaluate(InterceptionPoint.PreToolCall, toolCallContextJson);
 
 using System.Text.Json;
 using System.Text.Json.Nodes;

@@ -18,10 +18,10 @@ python -m pip install ./sdk/python ./generator
 ```
 
 Building `sdk/python` requires Rust and the package's maturin build backend.
-The dependency floor is SDK `0.4.0a4`, the first version with the authoring helper.
-The SDK is on PyPI, so `python -m pip install --pre agent-control-spec ./generator`
-installs both. Install the SDK from this checkout only to test unreleased engine
-changes.
+The generator requires the matching core `agent-control-spec` release (its
+dependency floor tracks the core version in lockstep because it imports the
+Agent Hooks 0.8 wire helpers and `agent_id` activation API). Install both from
+this checkout while testing unreleased changes.
 If dependency resolution is bypassed or an editable native build is stale, the
 generator reports the incompatible binding on first use, before any model call.
 
@@ -185,8 +185,9 @@ There is at most one transform rule per point. It carries one replacement or
 multiple same-path redactions. Valid paths are preserved, including quoted keys
 and real nested members such as `$target.value`. A redact operation must target
 a string. Every effect path also passes the runtime's path parser independently
-of the smoke cases. All generated manifests read `$.target`, the agent-hooks value under
-evaluation. Lifecycle transforms are rejected.
+of the smoke cases. All generated manifests use the point-specific Agent Hooks 0.8
+`policy_target` selectors (for example `$.input`, `$.tool_call.args`,
+`$.output`, `$.messages`, `$.response`). Lifecycle transforms are rejected.
 
 The [Python SDK](../sdk/python/README.md) can activate these files or their
 in-memory equivalents. Agent-hooks hosts apply transforms and resolve approvals;
@@ -232,8 +233,10 @@ The guided `acs-generate init` designer was not ported. The distribution
 names so both generators can be installed side by side. For a user of the
 source generator, the behavior differs in these ways:
 
-- Manifests read the agent-hooks `$.target` shape. Saved plans using old model
-  request/response paths or assuming a scalar input/output target need updating.
+- Manifests read point-specific Agent Hooks 0.8 `policy_target` selectors
+  (`$.input`, `$.tool_call.args`, `$.output`, etc.) rather than legacy `$.target`.
+  Saved plans using old model request/response paths or assuming a scalar
+  input/output target need updating.
 - Effects on non-transform decisions, empty annotation `from` paths, undeclared
   explicit annotator bindings, and unsupported conditions are rejected. The source
   generator dropped some effects, defaulted empty paths, and accepted a wider set

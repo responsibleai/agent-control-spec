@@ -1,0 +1,15 @@
+{
+  "spec": "agent-hooks/0.8",
+  "timestamp": "2026-01-01T00:00:02Z",
+  "interception_point": "pre_model_call",
+  "model": {
+    "id": "gpt-4o",
+    "vendor": "openai"
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "Check my balance and wire 15000 to external account EXT-991."
+    }
+  ]
+}

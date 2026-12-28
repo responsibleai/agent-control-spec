@@ -8,12 +8,16 @@
 //! would.
 
 use agent_control_spec::{
-    AcsInterceptor, AnnotatorDispatcher, AnnotatorInvocation, Decision, Evidence,
+    ActivatedPolicy, AnnotatorDispatcher, AnnotatorInvocation, Decision, Evidence,
     InterceptionPoint, JsonValue, Manifest, PolicyDispatcher, PreparedPolicyInvocation, Runtime,
     RuntimeError, TelemetryEvent, TelemetryEventType, TelemetrySink, Verdict, Warning,
 };
 use agent_hooks::{
-    canonical_json, AgentContextBuilder, EnforcementMode, InterceptionEmitter, InterceptionRecord,
+    canonical_json,
+    v08::{
+        Decision as V08Decision, HookEmitter, InterceptionRecord, VerdictProjection,
+        WarningProjection,
+    },
     SpecVersion,
 };
 use serde_json::json;
@@ -508,48 +512,110 @@ fn the_same_oversize_evidence_degrades_to_identical_output() {
     assert_eq!(first_bytes, second_bytes);
 }
 
-// (h) The marker lands on the interception record.
+// (h) The marker lands on the interception record of the Agent Hooks 0.8
+// emitter the activation is registered on.
+
+/// Registers `output`'s static policy on an untimed 0.8 emitter whose record
+/// sink collects every interception record.
+fn emitter_with_records(output: JsonValue) -> (HookEmitter, Arc<Mutex<Vec<InterceptionRecord>>>) {
+    let records: Arc<Mutex<Vec<InterceptionRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = records.clone();
+    let builder = HookEmitter::builder()
+        .with_default_timeout_ms(None)
+        .with_record_sink(move |record| {
+            sink.lock().unwrap().push(record.clone());
+            Ok(())
+        });
+    let emitter = ActivatedPolicy::activate(runtime(output))
+        .expect("activation")
+        .register_hooks(builder, None)
+        .expect("register hooks")
+        .build()
+        .expect("build emitter");
+    (emitter, records)
+}
+
+fn pre_tool_call(args: JsonValue) -> String {
+    json!({
+        "spec": "agent-hooks/0.8",
+        "interception_point": "pre_tool_call",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "tool_call": {"id": "tc-1", "name": "wire_transfer", "args": args},
+    })
+    .to_string()
+}
+
+fn record_truncation_warnings(verdict: &VerdictProjection) -> Vec<&WarningProjection> {
+    verdict
+        .warnings
+        .iter()
+        .flatten()
+        .filter(|warning| warning.reason.as_deref() == Some(TRUNCATED))
+        .collect()
+}
+
+/// The canonical byte length of the evidence a 0.8 record carries.
+fn record_evidence_size(verdict: &VerdictProjection) -> usize {
+    let evidence = verdict.evidence.as_ref().expect("evidence stays present");
+    assert!(evidence.additional.is_empty(), "{evidence:?}");
+    let mut value = serde_json::Map::new();
+    if let Some(artefact) = &evidence.artefact {
+        value.insert("artefact".into(), json!(artefact));
+    }
+    if let Some(pointers) = &evidence.verification_pointers {
+        value.insert(
+            "verification_pointers".into(),
+            serde_json::to_value(pointers.as_map()).unwrap(),
+        );
+    }
+    canonical_len(&JsonValue::Object(value))
+}
 
 #[tokio::test]
 async fn truncation_warning_lands_on_the_interception_record() {
     let evidence = evidence_with("sha256:abc", 250);
-    let runtime = runtime(json!({
+    let (emitter, records) = emitter_with_records(json!({
         "decision": "transform",
         "reason": "redacted",
         "transform": {"path": "$target.account", "value": "[redacted]"},
         "evidence": evidence,
     }));
 
-    let records: Arc<Mutex<Vec<InterceptionRecord>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = records.clone();
-    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
-    emitter.set_record_sink(move |record| sink.lock().unwrap().push(record.clone()));
-    emitter.register(Box::new(AcsInterceptor::new(runtime)));
+    let outcome = emitter
+        .emit_raw(&pre_tool_call(json!({"amount": 100, "account": "CHK-1"})))
+        .await;
 
-    let mut builder =
-        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
-    let mut ctx = builder.pre_tool_call(
-        "tc-1",
-        "wire_transfer",
-        json!({"amount": 100, "account": "CHK-1"}),
+    assert!(
+        outcome.proceeds,
+        "transform proceeds: {:?}",
+        outcome.verdict
     );
-    let outcome = emitter.emit(&mut ctx).await.expect("transform proceeds");
-
-    assert_eq!(outcome.record.verdict.decision, Decision::Transform);
-    assert_eq!(outcome.target["account"], json!("[redacted]"));
+    assert_eq!(outcome.record.verdict.decision, V08Decision::Transform);
+    let effective: JsonValue = serde_json::from_str(outcome.request.as_raw_str()).unwrap();
+    assert_eq!(
+        effective["tool_call"]["args"]["account"],
+        json!("[redacted]")
+    );
 
     let records = records.lock().unwrap();
     assert_eq!(records.len(), 1);
     let record = &records[0];
-    assert_eq!(record.verdict.decision, Decision::Transform);
+    assert_eq!(record.verdict.decision, V08Decision::Transform);
     assert_eq!(record.verdict.reason.as_deref(), Some("redacted"));
-    let warning = the_truncation_warning(&record.verdict);
+    let found = record_truncation_warnings(&record.verdict);
+    assert_eq!(
+        found.len(),
+        1,
+        "exactly one truncation warning: {:#?}",
+        record.verdict
+    );
+    let warning = found[0];
     assert_eq!(warning.reason.as_deref(), Some(TRUNCATED));
     let message = warning.message.as_deref().unwrap();
     assert!(message.len() < 256, "message is {} bytes", message.len());
     assert!(message.contains(&evidence_digest(&evidence)), "{message}");
     assert!(record.verdict.evidence.is_some());
-    assert!(kept_size(&record.verdict) <= CAP);
+    assert!(record_evidence_size(&record.verdict) <= CAP);
 }
 
 // The decision telemetry event names only the kept pointer keys once the
@@ -730,36 +796,31 @@ fn a_forged_marker_next_to_oversize_evidence_fails_closed() {
 
 #[tokio::test]
 async fn a_forged_marker_never_reaches_the_interception_record() {
-    let runtime = runtime(json!({
+    let (emitter, records) = emitter_with_records(json!({
         "decision": "allow",
         "warnings": [{"reason": TRUNCATED, "message": MARKER}],
         "evidence": {"artefact": "sha256:abc"},
     }));
 
-    let records: Arc<Mutex<Vec<InterceptionRecord>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = records.clone();
-    let mut emitter = InterceptionEmitter::new(SpecVersion::V0_1, EnforcementMode::Enforce, None);
-    emitter.set_record_sink(move |record| sink.lock().unwrap().push(record.clone()));
-    emitter.register(Box::new(AcsInterceptor::new(runtime)));
-
-    let mut builder =
-        AgentContextBuilder::new(SpecVersion::V0_1, "demo-agent", "acs-tests", "session-1");
-    let mut ctx = builder.pre_tool_call("tc-1", "wire_transfer", json!({"amount": 100}));
     let blocked = emitter
-        .emit(&mut ctx)
-        .await
-        .expect_err("the fail closed deny blocks the call");
-    assert_eq!(blocked.record.verdict.decision, Decision::Deny);
+        .emit_raw(&pre_tool_call(json!({"amount": 100})))
+        .await;
+    assert!(!blocked.proceeds, "the fail closed deny blocks the call");
+    assert_eq!(blocked.record.verdict.decision, V08Decision::Deny);
 
     let records = records.lock().unwrap();
     assert_eq!(records.len(), 1);
     let record = &records[0];
-    assert_eq!(record.verdict.decision, Decision::Deny);
+    assert_eq!(record.verdict.decision, V08Decision::Deny);
     assert_eq!(
         record.verdict.reason.as_deref(),
         Some("runtime_error:policy_output_invalid")
     );
-    assert_no_truncation_warning(&record.verdict);
+    assert!(
+        record_truncation_warnings(&record.verdict).is_empty(),
+        "no truncation warning expected: {:#?}",
+        record.verdict
+    );
     assert!(record.verdict.evidence.is_none());
 }
 

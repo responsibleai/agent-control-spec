@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
-from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor
+from agent_control_spec import ActivatedPolicy, AsyncAcsInterceptor, HookVerdict
 from agent_control_spec_remote_policy import RemotePolicyFileLoader
 from agent_control_spec_remote_policy import client as client_module
 from agent_control_spec_remote_policy.client import SnapshotEvaluation
@@ -22,7 +22,6 @@ from agent_control_spec_remote_policy.poller import (
     PolicyUnavailable,
     PollerConfig,
 )
-from agent_hooks import InterceptionEmitter, Verdict
 
 from .test_client import context
 from .test_integration import write_config
@@ -72,7 +71,7 @@ def test_final_gate_follows_backend_task_handoff(
             selected: Mapping[str, JsonValue],
             *,
             timeout_seconds: float = 10,
-        ) -> Verdict:
+        ) -> HookVerdict:
             verdict = await actual_evaluate(
                 snapshot, point, selected, timeout_seconds=timeout_seconds
             )
@@ -161,9 +160,9 @@ def test_final_gate_follows_backend_task_handoff(
                 actual_check(result)
 
             monkeypatch.setattr(SnapshotEvaluation, "assert_current", outer_check)
-            # agent-hooks b2 annotates sync Interceptor but awaits it at runtime.
-            emitter = InterceptionEmitter(timeout=15).register(control)  # pyright: ignore[reportArgumentType]
-            operation = asyncio.create_task(emitter.emit_unchecked(context("agent0")))
+            operation = asyncio.create_task(
+                control.intercept(context("agent0"), agent_id="agent0")
+            )
             mutation: asyncio.Task[object] | None = None
             await asyncio.wait_for(native_done.wait(), 10)
             try:
@@ -201,13 +200,14 @@ def test_final_gate_follows_backend_task_handoff(
                     asyncio.get_running_loop().call_soon(acknowledged.set)
                     await acknowledged.wait()
                 allow_inner.set()
-                record = await operation
-                assert order == ["native", "inner", "outer"]
                 if change in ("unchanged", "other_agent"):
-                    assert record.verdict.decision.value == "allow"
+                    verdict = await operation
+                    assert order == ["native", "inner", "outer"]
+                    assert verdict.decision.value == "allow"
                 else:
-                    assert record.verdict.decision.value == "deny"
-                    assert record.verdict.reason == "host_error:interceptor_failed"
+                    with pytest.raises(PolicyUnavailable):
+                        await operation
+                    assert order == ["native", "inner", "outer"]
             finally:
                 allow_inner.set()
                 commit.set()

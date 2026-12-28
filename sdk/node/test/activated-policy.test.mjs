@@ -8,9 +8,10 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
+import { V08ContextBuilder } from "./helpers/v08.mjs";
+
 const require = (await import("node:module")).createRequire(import.meta.url);
 const { ActivatedPolicy } = require("../dist/index.js");
-const { AgentContextBuilder } = require("@responsibleai/agent-hooks");
 
 const manifest = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -18,8 +19,7 @@ const manifest = path.join(
   "manifest.yaml",
 );
 
-const builder = () =>
-  new AgentContextBuilder({ agentId: "a", framework: "test", sessionId: "s" });
+const builder = () => new V08ContextBuilder();
 
 test("activate then evaluate a bound point", () => {
   const policy = ActivatedPolicy.activate(manifest);
@@ -58,9 +58,16 @@ test("intervention points report what the version governs", () => {
 
 test("a point the policy does not bind fails closed rather than throwing", () => {
   const policy = ActivatedPolicy.activate(manifest);
+  const verdict = policy.evaluate("pre_model_call", builder().preModelCall());
+  assert.equal(verdict.decision, "deny");
+  assert.equal(verdict.reason, "runtime_error:intervention_point_unknown");
+});
+
+test("a mismatched interception_point fails closed as request_invalid", () => {
+  const policy = ActivatedPolicy.activate(manifest);
   const verdict = policy.evaluate("pre_model_call", builder().input("hello"));
   assert.equal(verdict.decision, "deny");
-  assert.match(verdict.reason, /^runtime_error:/);
+  assert.equal(verdict.reason, "runtime_error:request_invalid");
 });
 
 test("an unknown point name is a boundary error", () => {

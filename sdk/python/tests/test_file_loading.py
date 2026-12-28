@@ -15,8 +15,10 @@ import pytest
 from agent_control_spec import (
     ActivatedPolicy,
     AsyncAcsInterceptor,
+    Decision,
 )
-from agent_hooks import AgentContextBuilder, InterceptionBlocked, InterceptionEmitter
+
+from ._v08_helpers import v08_input, v08_pre_tool_call
 
 ROOT = Path(__file__).resolve().parents[3]
 LOCAL = ROOT / "examples/python_composition/limits.yaml"
@@ -32,25 +34,24 @@ def test_local_activation_and_interceptor_preserve_full_verdict(amount: int) -> 
     policy = ActivatedPolicy.activate(str(LOCAL))
 
     async def scenario() -> None:
-        context = AgentContextBuilder(
-            agent_id="example", framework="test", session_id="test"
-        ).pre_tool_call(
+        context = v08_pre_tool_call(
             call_id="refund",
             name="issue_refund",
             args={"order_id": "example", "amount": amount},
         )
         native = policy.evaluate("pre_tool_call", context)
         async with AsyncAcsInterceptor(policy, "local-control") as control:
-            assert (await control.intercept(context)).to_wire() == native.to_wire()
-            # agent-hooks b2 annotates a sync protocol; its runtime awaits async.
-            emitter = InterceptionEmitter().register(control, control.name)  # pyright: ignore[reportArgumentType]
+            verdict = await control.intercept(context)
+            assert verdict.to_wire() == native.to_wire()
             if amount < 0:
-                with pytest.raises(InterceptionBlocked):
-                    await emitter.emit(context)
+                assert verdict.decision is Decision.DENY
+            elif amount > 100:
+                assert verdict.decision is Decision.TRANSFORM
+                assert verdict.transform == {
+                    "args": {"order_id": "example", "amount": 100}
+                }
             else:
-                result = await emitter.emit(context)
-                if amount > 100:
-                    assert result.target == {"order_id": "example", "amount": 100}
+                assert verdict.decision is Decision.ALLOW
         assert control.closed and control.in_flight == control.waiting == 0
 
     asyncio.run(scenario())
@@ -74,9 +75,7 @@ def test_relative_extends_remains_within_native_manifest_root(tmp_path: Path) ->
     )
     direct = ActivatedPolicy(str(child))
     policy = ActivatedPolicy.activate(str(child))
-    context = AgentContextBuilder(
-        agent_id="example", framework="test", session_id="s"
-    ).input(content="local")
+    context = v08_input("local")
     assert (
         policy.evaluate("input", context).to_wire()
         == direct.evaluate("input", context).to_wire()

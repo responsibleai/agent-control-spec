@@ -233,7 +233,7 @@ def test_a_transform_at_startup_or_shutdown_is_rejected(point: str):
     )
     with pytest.raises(PlanError) as excinfo:
         parse(plan)
-    assert "AGENT-HOOKS-0.1 section 4.3" in str(excinfo.value)
+    assert "Agent Hooks 0.8" in str(excinfo.value)
     assert "host_error:transform_target_forbidden" in str(excinfo.value)
 
 

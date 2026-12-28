@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import agent_control_spec as _core
 
-MANAGED_ACTIVATION_API_VERSION = 1
+MANAGED_ACTIVATION_API_VERSION = 2
 
 from .auth import (
     AuthenticationRequest,

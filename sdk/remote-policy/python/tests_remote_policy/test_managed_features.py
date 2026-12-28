@@ -45,7 +45,6 @@ from agent_control_spec_remote_policy.poller import (
     PollerConfig,
     remote_configuration_note,
 )
-from agent_hooks import InterceptionEmitter
 
 from examples.remote_policy.demo import managed_demo
 from examples.remote_policy.server import PolicyServer
@@ -85,12 +84,33 @@ else:
         try:
             access()
         except optional.PolicyUsageError as error:
-            assert "managed activation API 1" in str(error)
+            assert "managed activation API 2" in str(error)
         else:
             raise AssertionError("unsupported managed access must be actionable")
 """
     result = subprocess.run(
         [sys.executable, "-I", "-B", "-c", probe, "supported" if supported else "old"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_import_fails_against_core_without_hook_verdict() -> None:
+    probe = """
+import agent_control_spec as core
+
+delattr(core, "HookVerdict")
+try:
+    import agent_control_spec_remote_policy
+except ImportError:
+    raise SystemExit(0)
+raise AssertionError("remote-policy must fail to import without HookVerdict")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe],
         capture_output=True,
         text=True,
         check=False,
@@ -371,7 +391,7 @@ def test_new_core_rejects_missing_optional_managed_capability(
 
     path = write_config(tmp_path, configuration(1))
     monkeypatch.delattr(optional, "MANAGED_ACTIVATION_API_VERSION")
-    with pytest.raises(RemotePolicyDependencyError, match="managed activation API 1"):
+    with pytest.raises(RemotePolicyDependencyError, match="managed activation API 2"):
         ActivatedPolicy.activate(str(path))
 
 
@@ -424,13 +444,9 @@ def test_process_wide_worker_saturation_is_an_explicit_emitter_denial(
             # Reserve the same process-wide admission used by real worker tests.
             slot = evaluation_module._WorkerSlot("agent0")
             try:
-                # agent-hooks b2 annotates sync Interceptor, supports async at runtime.
-                emitter = InterceptionEmitter().register(control)  # pyright: ignore[reportArgumentType]
-                record = await emitter.emit_unchecked(context("agent0"))
-                assert record.verdict.decision.value == "deny"
-                assert (
-                    record.verdict.reason == "runtime_error:acs_async_capacity_exceeded"
-                )
+                verdict = await control.intercept(context("agent0"))
+                assert verdict.decision.value == "deny"
+                assert verdict.reason == "runtime_error:acs_async_capacity_exceeded"
             finally:
                 slot.release()
             assert (

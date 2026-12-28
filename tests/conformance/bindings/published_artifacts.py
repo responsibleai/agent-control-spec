@@ -195,7 +195,12 @@ class B:
     def dispatch(s, *a): raise RuntimeError("classifier unreachable")
 def hook(d):
     v = AcsInterceptor(M, annotator_dispatcher=d).intercept(
-        {{"interception_point": "input", "input": "hi"}})
+        {{
+            "spec": "agent-hooks/0.8",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "interception_point": "input",
+            "input": {{"role": "user", "content": "hi"}},
+        }})
     return (str(getattr(v.decision, "value", v.decision)).lower(), v.reason)
 c = C(1); b = hook(c); h = hook(C(7)); f = hook(B())
 s = StreamSession(safety_level="blocking", response_tasks=["pii"])
@@ -212,7 +217,12 @@ print(json.dumps({{
     "artifacts_bad_rego": len(validate_artifacts({rego!r}, {bad!r})),
     "limits_capped_denies": str(getattr(
         AcsInterceptor(M, annotator_dispatcher=C(1), limits={cap!r}).intercept(
-            {{"interception_point": "input", "input": {big!r}}}).decision,
+            {{
+                "spec": "agent-hooks/0.8",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "interception_point": "input",
+                "input": {{"role": "user", "content": {big!r}}},
+            }}).decision,
         "value", "")).lower() == "deny",
 }}))
 """
@@ -244,7 +254,12 @@ const fs = require('fs');
 const M = %s;
 function hook(d) {
   const i = acs.AcsInterceptor.fromPath(M, { annotatorDispatcher: d });
-  const v = i.interceptSync({ interception_point: 'input', input: 'hi' });
+  const v = i.interceptSync({
+    spec: 'agent-hooks/0.8',
+    timestamp: '2026-01-01T00:00:00Z',
+    interception_point: 'input',
+    input: { role: 'user', content: 'hi' },
+  });
   return [String(v.decision).toLowerCase(), v.reason ?? null];
 }
 let calls = 0;
@@ -268,7 +283,12 @@ console.log(JSON.stringify({
   artifacts_bad_rego: acs.validateArtifacts(%s, %s).length,
   limits_capped_denies: String(acs.AcsInterceptor
     .fromPath(M, { annotatorDispatcher: () => ({ severity: 1 }), limits: %s })
-    .interceptSync({ interception_point: 'input', input: %s }).decision).toLowerCase() === 'deny',
+    .interceptSync({
+      spec: 'agent-hooks/0.8',
+      timestamp: '2026-01-01T00:00:00Z',
+      interception_point: 'input',
+      input: { role: 'user', content: %s },
+    }).decision).toLowerCase() === 'deny',
 }));
 """
 
@@ -380,7 +400,16 @@ def check_dotnet(art: dict, stage: Path) -> dict:
         DOTNET_PROGRAM.replace("__MANIFEST__", json.dumps(str(HOOKS_MANIFEST)))
         .replace(
             "CTX_JSON",
-            json.dumps(json.dumps({"interception_point": "input", "input": "hi"})),
+            json.dumps(
+                json.dumps(
+                    {
+                        "spec": "agent-hooks/0.8",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "interception_point": "input",
+                        "input": {"role": "user", "content": "hi"},
+                    }
+                )
+            ),
         )
         .replace("SEV1", json.dumps(json.dumps({"severity": 1})))
         .replace("SEV7", json.dumps(json.dumps({"severity": 7})))
@@ -389,7 +418,16 @@ def check_dotnet(art: dict, stage: Path) -> dict:
         .replace("__CAP__", json.dumps(json.dumps(SMALL_CAP)))
         .replace(
             "__BIGCTX__",
-            json.dumps(json.dumps({"interception_point": "input", "input": BIG_INPUT})),
+            json.dumps(
+                json.dumps(
+                    {
+                        "spec": "agent-hooks/0.8",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "interception_point": "input",
+                        "input": {"role": "user", "content": BIG_INPUT},
+                    }
+                )
+            ),
         )
     )
     (app / "Program.cs").write_text(program)
@@ -423,7 +461,7 @@ fn hook(m: &str, d: Arc<dyn AnnotatorDispatcher>) -> (String, Option<String>) {
     let manifest = Manifest::from_path(m).expect("manifest");
     let rt = Runtime::new(manifest, d, Arc::new(BindingPolicyDispatcher::new())).expect("runtime");
     let ctx: serde_json::Value =
-        serde_json::from_str(r#"{"interception_point":"input","input":"hi"}"#).unwrap();
+        serde_json::from_str(r#"{"spec":"agent-hooks/0.8","timestamp":"2026-01-01T00:00:00Z","interception_point":"input","input":{"role":"user","content":"hi"}}"#).unwrap();
     let v = rt.evaluate(&ctx).verdict;
     (format!("{:?}", v.decision).to_lowercase(), v.reason.clone())
 }
@@ -498,7 +536,16 @@ serde_json = "1"
         .replace("BAD_BUNDLES", json.dumps(json.dumps(BAD_BUNDLES)))
         .replace(
             "BIG_CTX",
-            json.dumps(json.dumps({"interception_point": "input", "input": BIG_INPUT})),
+            json.dumps(
+                json.dumps(
+                    {
+                        "spec": "agent-hooks/0.8",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "interception_point": "input",
+                        "input": {"role": "user", "content": BIG_INPUT},
+                    }
+                )
+            ),
         )
     )
     out = run(

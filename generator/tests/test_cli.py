@@ -19,8 +19,7 @@ from agent_control_spec_generator.llm import (
     OpenAICompatibleLanguageModel,
     StubLanguageModel,
 )
-from agent_hooks import AgentContextBuilder
-from conftest import PAYMENTS_PLAN, minimal_plan
+from conftest import PAYMENTS_PLAN, V08ContextBuilder, minimal_plan
 
 
 @pytest.fixture
@@ -193,9 +192,7 @@ def test_a_tools_file_is_read_in_either_format(scripted, tmp_path, suffix, dump)
     policy = ActivatedPolicy.activate(str(out / "manifest.yaml"))
     verdict = policy.evaluate(
         "pre_tool_call",
-        AgentContextBuilder(agent_id="a", framework="t", session_id="s").pre_tool_call(
-            call_id="c", name="lookup", args={}
-        ),
+        V08ContextBuilder().pre_tool_call(call_id="c", name="lookup", args={}),
     )
     assert (verdict.decision.value, verdict.reason) == ("deny", "blocked")
 

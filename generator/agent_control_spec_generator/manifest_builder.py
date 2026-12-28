@@ -10,7 +10,7 @@ from typing import Any
 from .conditions import inspect_conditions
 from .plan import PlanError, PolicyPlan
 from .util import slugify
-from .vocabulary import INTERVENTION_POINT_BY_NAME, POLICY_TARGET, manifest_version
+from .vocabulary import INTERVENTION_POINT_BY_NAME, manifest_version
 
 
 def validate_inventory(inventory: Any) -> dict[str, dict[str, Any]]:
@@ -109,7 +109,7 @@ def build_manifest(
     for point in points:
         spec = INTERVENTION_POINT_BY_NAME[point]
         config: dict[str, Any] = {
-            "policy_target": POLICY_TARGET,
+            "policy_target": spec.policy_target,
             "policy_target_kind": spec.policy_target_kind,
             "policy": {
                 "id": slug,

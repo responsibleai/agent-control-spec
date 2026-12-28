@@ -88,6 +88,32 @@ def test_core_version_bump_must_move_the_polling_requirement(tmp_path):
         module.read_versions()
 
 
+def test_generator_raises_clear_error_when_core_lacks_agent_hooks_spec():
+    import subprocess
+    import sys
+
+    probe = """
+import agent_control_spec as core
+
+delattr(core, "AGENT_HOOKS_SPEC")
+try:
+    import agent_control_spec_generator.validation
+except ImportError as exc:
+    msg = str(exc)
+    assert "AGENT_HOOKS_SPEC" in msg and "0.5.0" in msg, msg
+    raise SystemExit(0)
+raise AssertionError("generator must raise ImportError when AGENT_HOOKS_SPEC is missing")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_setuptools_pin_drift_is_rejected(tmp_path, capsys):
     module = copied_metadata(tmp_path)
     path = tmp_path / ".github/requirements/setuptools.txt"
@@ -118,15 +144,16 @@ def test_generator_version_drift_is_rejected(tmp_path):
 
 def test_floor_cannot_admit_sdk_without_authoring(tmp_path):
     module = copied_metadata(tmp_path)
+    core = module.read_versions()["sdk/python/pyproject.toml"]
+    expected_floor = module.sdk_requirement(core)
     path = tmp_path / "generator/pyproject.toml"
+    source = path.read_text(encoding="utf-8")
+    assert expected_floor in source
     path.write_text(
-        path.read_text(encoding="utf-8").replace(
-            "agent-control-spec>=0.4.0a4",
-            "agent-control-spec>=0.4.0a3",
-        ),
+        source.replace(expected_floor, "agent-control-spec>=0.4.0a3,<0.5", 1),
         encoding="utf-8",
     )
-    with pytest.raises(AssertionError, match="first authoring-enabled SDK"):
+    with pytest.raises(AssertionError, match="generator package must require"):
         module.read_versions()
 
 
