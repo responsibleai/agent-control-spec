@@ -6,9 +6,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sys
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import replace
 from typing import Any, Literal, cast
+from unittest.mock import patch
 
 import agent_control_spec_remote_policy as public_pkg
 import httpx
@@ -31,6 +33,7 @@ from agent_control_spec_remote_policy._hybrid import (
     HostedEvaluationError,
     HostedUnifiedModerateConfig,
     HybridEvaluationError,
+    HybridEvaluationResult,
     HybridPolicyEvaluator,
     InvalidEvaluationModeError,
     LocalPolicyStore,
@@ -41,7 +44,7 @@ from agent_control_spec_remote_policy._hybrid import (
     compute_request_binding_digest,
 )
 from agent_control_spec_remote_policy.poller import JsonValue, decode_json
-from agent_hooks import AgentContextBuilder, Decision
+from agent_hooks import AgentContextBuilder, Decision, Verdict
 
 from .test_remote_policy import FakeClock, MemorySource, document, reply
 
@@ -1101,6 +1104,51 @@ def test_invalid_or_missing_mode_is_rejected(bad_mode: object) -> None:
 def test_internal_hybrid_module_is_not_exported_publicly() -> None:
     assert "HybridPolicyEvaluator" not in public_pkg.__all__
     assert not hasattr(public_pkg, "HybridPolicyEvaluator")
+
+
+def test_hosted_requires_october_sdk_before_transport() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        pytest.fail("missing October SDK must fail before transport")
+
+    async def scenario() -> None:
+        hosted = HostedUnifiedModerateConfig(
+            endpoint=ENDPOINT,
+            credential=StaticBearerProvider(),
+            transport=httpx.MockTransport(handler),
+        )
+        ctx = _refund_context(25)
+        async with HybridPolicyEvaluator(hosted=hosted) as evaluator:
+            with (
+                patch.dict(sys.modules, {"agent_hooks": None}),
+                pytest.raises(PolicyUsageError, match="agent-hooks-sdk"),
+            ):
+                await evaluator.evaluate(
+                    mode="hosted",
+                    policy=PinnedPolicyRef(POLICY_RESOURCE_ID, ARM_REVISION),
+                    point="pre_tool_call",
+                    context=ctx,
+                )
+
+    asyncio.run(scenario())
+
+
+def test_local_allowed_does_not_require_legacy_permits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(Decision, "permits")
+    for decision, expected in (("allow", True), ("deny", False), ("transform", True)):
+        wire: dict[str, Any] = {"decision": decision, "reason": "test"}
+        if decision == "transform":
+            wire["transform"] = {"path": "$target.amount", "value": 25}
+        verdict = Verdict.from_wire(wire)
+        result = HybridEvaluationResult(
+            mode=EvaluationMode.LOCAL,
+            decision=verdict.decision,
+            verdict=verdict,
+            policy_id=POLICY_RESOURCE_ID,
+            policy_revision=ARM_REVISION,
+        )
+        assert result.allowed is expected
 
 
 @pytest.mark.parametrize("status", [200, 409])

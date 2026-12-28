@@ -36,11 +36,18 @@ from dataclasses import dataclass, field
 from enum import Enum
 from http.cookiejar import Cookie, DefaultCookiePolicy
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, Self, TypeGuard, cast, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Literal,
+    Protocol,
+    Self,
+    TypeGuard,
+    cast,
+    runtime_checkable,
+)
 
 import httpx
-from agent_hooks import Decision, Verdict, canonical_json
-from agent_hooks import _core as _hooks_core
 
 from .auth import (
     AuthenticationRequest,
@@ -58,6 +65,9 @@ from .poller import (
     PolicyUsageError,
     PolicyValidationError,
 )
+
+if TYPE_CHECKING:
+    from agent_hooks import Decision, Verdict
 
 _LOG = logging.getLogger(__name__)
 
@@ -750,7 +760,7 @@ class HybridEvaluationResult:
     @property
     def allowed(self) -> bool:
         """True only when the verdict decision permits proceeding."""
-        return self.decision.permits
+        return self.decision.value in ("allow", "transform")
 
     @property
     def reason(self) -> str | None:
@@ -762,6 +772,9 @@ class HybridEvaluationResult:
 
 
 def _parse_verdict(raw: object) -> Verdict:
+    from agent_hooks import Verdict, canonical_json
+    from agent_hooks import _core as _hooks_core
+
     if not isinstance(raw, dict):
         raise HostedEvaluationError("Hosted response verdict must be a JSON object")
     raw_dict = cast(dict[str, JsonValue], raw)
@@ -900,6 +913,8 @@ def _validate_harm_results(raw: object) -> Mapping[str, JsonValue]:
 
 
 def _parse_layer(raw: object) -> EvaluatedPolicyLayer:
+    from agent_hooks import Decision
+
     if not isinstance(raw, dict):
         raise HostedEvaluationError(
             "Hosted receipt evaluatedPolicyLayers items must be objects"
@@ -972,6 +987,8 @@ def _verify_hosted_envelope(
     point: str,
     expected_binding_digest: str,
 ) -> tuple[Verdict, EvaluatedPolicyLayer, HostedEvaluationReceipt]:
+    from agent_hooks import Decision, canonical_json
+
     if not isinstance(decoded, dict) or decoded.keys() != {"verdict", "extensions"}:
         raise HostedEvaluationError(
             "Hosted response must contain only 'verdict' and 'extensions'"
@@ -1479,6 +1496,12 @@ class HybridPolicyEvaluator:
         captured, body_bytes = _freeze_context(
             context, point, require_agent_hooks_envelope=True
         )
+        try:
+            from agent_hooks import _core as _hooks_core
+        except ImportError as exc:
+            raise PolicyUsageError(
+                "October hosted evaluation requires agent-hooks-sdk==0.1.0b3"
+            ) from exc
         selectors = policy.hosted_selectors()
         try:
             expected_binding_digest = compute_request_binding_digest(
