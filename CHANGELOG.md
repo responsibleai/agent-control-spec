@@ -4,11 +4,26 @@
 
 - **Breaking (All SDKs): Agent Hooks 0.8 is now the only hook wire format
   across Rust, .NET, Python (including optional `remote-policy`), and Node.**
-  Every SDK validates inbound requests and projects schema-validated
-  `agent-hooks/0.8` responses (including whole-member transforms, strict 0.8
-  numeric admission, canonical evidence byte caps, and trusted host
-  `agent_id` enforcement) through the shared native `agent_hooks::v08` layer,
-  with no wire-version selector and no 0.1 fallback.
+  Rust, Python, and Node validate inbound requests against their Agent Hooks
+  0.8 schemas (requiring `"spec": "agent-hooks/0.8"`) and project
+  schema-validated `agent-hooks/0.8` responses (including whole-member
+  transforms, strict 0.8 numeric admission, canonical evidence byte caps, and
+  trusted host `agent_id` enforcement) through the shared native
+  `agent_hooks::v08` layer, with no wire-version selector and no 0.1 fallback.
+  The C ABI (`sdk/ffi`, used by .NET's string overload) preserves
+  host-prepared bare snapshots without running full wire-request schema
+  validation, while still rejecting non-0.8 `spec` values, point mismatches,
+  out-of-range/inexact numbers, and invalid response projections.
+  - **Numeric admission (All SDKs):** Mathematically integral JSON numbers in
+    any spelling (including scientific notation such as `1e20` or `-1e19`) must
+    fall within `i64::MIN..=u64::MAX`, and non-integral floats must round-trip
+    losslessly in `f64`; values outside those bounds fail closed with
+    `runtime_error:request_invalid` before policy dispatch.
+  - **Release version line:** The first shared Agent Hooks 0.8 release must
+    ship as `0.5.0` or later (the `0.5.0` line, including `0.5.0` pre-releases,
+    never `0.4.x`) so published `0.4.0b2` polling packages
+    (`agent-control-spec>=0.4.0b2,<0.5`) cannot resolve to an incompatible 0.8
+    core.
   - **Rust (`engine/`):** `ActivatedPolicy::register_hooks` and
     `register_named_hooks` on `agent_hooks::v08::HookEmitterBuilder` are the
     only host entry points. Removed `agent_control_spec::AcsInterceptor`,
@@ -19,33 +34,53 @@
   - **Python (`sdk/python/` + `sdk/remote-policy/python/` + `generator/`):**
     Removed the 0.1 `agent-hooks-sdk` runtime dependency. Exported typed 0.8
     wire contracts (`AGENT_HOOKS_SPEC`, `InterceptionPoint`, `Decision`,
-    `Warning`, `HookVerdict`, `HookResponse`, including `result_labels` for
+    `HookWarning`, `HookVerdict`, `HookResponse`, including `result_labels` for
     information-flow control and §4.5 response `extensions` tolerance)
     directly from `agent_control_spec`, bumped `MANAGED_ACTIVATION_API_VERSION`
     to `2` with typed `AgentScopedAsyncPolicyEvaluator`, added optional trusted
     `agent_id` to `AcsInterceptor`, `ActivatedPolicy`, and `AsyncAcsInterceptor`
     (including trusted multi-agent routing and worker IPC propagation for
-    remote policies), migrated `StreamSession.record_verdict` to
-    `record_verdict_v08` (settling malformed/wrong-point verdicts as
+    remote policies), kept the `StreamSession.record_verdict` method name while
+    requiring Agent Hooks 0.8 verdicts or response envelopes (backed by
+    `record_verdict_v08`, settling malformed/ambiguous/wrong-point verdicts as
     `host_error:verdict_invalid`), updated `generator` to emit 0.8
     point-specific `policy_target` selectors (`$.input`, `$.tool_call.args`,
     etc.), and aligned `generator/pyproject.toml` to the matching core SDK
-    floor. Hosts now own per-call deadlines (e.g., `asyncio.wait_for`) and
-    multi-control composition records until an upstream Python 0.8 emitter
-    ships.
+    floor. **Migrating a 0.1 Python host:** (1) drop `agent-hooks` emitter
+    registration and call `AcsInterceptor.intercept` / `AsyncAcsInterceptor.intercept`
+    or `ActivatedPolicy.evaluate` directly (hosts own per-call deadlines such
+    as `asyncio.wait_for` and multi-control composition until an upstream
+    Python 0.8 emitter ships); (2) handle the returned `HookVerdict` directly;
+    (3) include `spec: "agent-hooks/0.8"` and `timestamp` on every request;
+    (4) apply whole-member `verdict.transform` replacements (e.g.
+    `{"args": ...}`, `{"messages": ...}`) instead of 0.1 `{path, value}`
+    edits; and (5) update hand-written manifest `policy_target` selectors to
+    0.8 paths (`$.messages`, `$.response`, `$.tool_result.value`, `$.output`)
+    and pass trusted `agent_id` for Cedar or `$snap.agent`.
   - **Node (`sdk/node/`):** Removed the 0.1 `@responsibleai/agent-hooks`
     runtime dependency. Exported strict 0.8 TypeScript contracts
     (`AGENT_HOOKS_SPEC`, `ModelInfo`, `ToolResult`, `HookRequest`,
     `HookTransform`, `HookVerdict`, `HookResponse`, including `result_labels`
     and §4.5 response `extensions`), validated native responses at runtime
-    instead of blind casts, rejected non-finite numbers (`NaN`/`Infinity`),
-    added optional trusted `agentId`, and migrated `StreamSession.recordVerdict`
-    to `record_verdict_v08`. Hosts own per-call deadlines (e.g.,
-    `Promise.race` with a fail-closed timeout) and multi-control composition
-    until an upstream Node 0.8 emitter ships.
+    instead of blind casts (throwing on unsafe integers outside `±(2^53-1)`),
+    rejected non-finite numbers (`NaN`/`Infinity`, boxed `Number` objects, and
+    lossy array elements), added optional trusted `agentId` (required for
+    Cedar), and kept the `StreamSession.recordVerdict` method name while
+    requiring Agent Hooks 0.8 verdicts or response envelopes (backed by
+    `record_verdict_v08`). **Migrating a 0.1 Node host:** (1) drop
+    `@responsibleai/agent-hooks` emitter registration and call
+    `AcsInterceptor.intercept` / `interceptSync` or `ActivatedPolicy.evaluate`
+    directly (hosts own per-call deadlines such as `Promise.race` and
+    multi-control composition until an upstream Node 0.8 emitter ships);
+    (2) handle the returned `HookVerdict` directly; (3) include
+    `spec: "agent-hooks/0.8"` and `timestamp` on every request; (4) apply
+    whole-member `verdict.transform` replacements instead of 0.1 `{path, value}`
+    edits; and (5) update hand-written manifest `policy_target` selectors to
+    0.8 paths and pass trusted `agentId` for Cedar or `$snap.agent`.
   - **.NET (`sdk/dotnet/` + `sdk/ffi/`):** Already 0.8-only (see `.NET SDK
     0.5.0-beta.3`); `sdk/ffi` now shares the canonical `engine::wire` 0.8
-    request/response helper.
+    request/response helper and fails closed with `runtime_error:request_invalid`
+    when an explicit point disagrees with a snapshot's `interception_point`.
   - **Rollback:** pin the previous release (`0.4.0-beta.2` / `0.4.0b2`)
     together with its matching 0.1 `agent-hooks` package.
 - Conformance: the vendored Agent Hooks 0.1 corpus and its CTK

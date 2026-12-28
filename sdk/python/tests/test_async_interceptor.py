@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from agent_control_spec import ActivatedPolicy, Decision, HookVerdict, _evaluation
+from agent_control_spec import ActivatedPolicy, Decision, _evaluation
 from agent_control_spec.async_interceptor import (
     AsyncAcsInterceptor,
     AsyncAcsLoopMismatchError,
@@ -219,7 +219,7 @@ def test_close_rejects_pending_and_new_work_and_drains_after_cancellation():
 
 
 @pytest.mark.parametrize("scope", list(Scope))
-def test_scoping_preserves_bound_denial_and_other_controls(scope):
+def test_scoping_preserves_bound_denial(scope):
     async def run():
         policy = ActivatedPolicy.from_memory(TOOL_MANIFEST, {})
         async with AsyncAcsInterceptor(policy, scope=scope) as adapter:
@@ -235,9 +235,6 @@ def test_scoping_preserves_bound_denial_and_other_controls(scope):
             )
             assert tool_verdict.decision is Decision.DENY
             assert tool_verdict.reason == "tool_policy_still_enforced"
-            if scope is Scope.BOUND_POINTS_ONLY:
-                other = HookVerdict.deny(reason="startup_control")
-                assert other.decision is Decision.DENY
 
     asyncio.run(run())
 

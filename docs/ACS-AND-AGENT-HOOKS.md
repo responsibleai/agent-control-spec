@@ -184,13 +184,13 @@ The first request produces two allows. The second is denied by `orders`
 and never reaches the ledger. The third produces a transform from `limits`
 and an allow from `orders`; the operation receives 100 rather than 150.
 
-`record.verdict` is the combined decision. `record.verdicts` identifies the
-contributing controls and their decisions. Check both, but also test the
+Check both the combined verdict and the per-control verdicts, and also test the
 operation itself: a denial must mean zero invocations, and a transform must
-change the arguments received. `take_records()` drains the retained copies
-after this example handles the returned record. The
+change the arguments received. The
 [example and tests](../examples/python_composition/README.md) exercise these
-conditions using the published packages.
+conditions in CI against the checkout build and the built Agent Hooks 0.8 wheel
+(and against the published PyPI package once the first `0.5.0`+ 0.8 release is
+live).
 
 ## If your policies require approval
 

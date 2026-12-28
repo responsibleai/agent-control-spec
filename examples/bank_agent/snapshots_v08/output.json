@@ -1,0 +1,8 @@
+{
+  "spec": "agent-hooks/0.8",
+  "timestamp": "2026-01-01T00:00:06Z",
+  "interception_point": "output",
+  "output": {
+    "content": "Account CHK-0042198 balance is 48200. The wire transfer requires approval."
+  }
+}

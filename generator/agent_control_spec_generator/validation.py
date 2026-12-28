@@ -8,18 +8,29 @@ neither policy completeness nor coverage of a host's actual inputs.
 
 from __future__ import annotations
 
+import importlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
 
+import agent_control_spec as _agent_control_spec
 import yaml
-from agent_control_spec import AGENT_HOOKS_SPEC, ActivatedPolicy
+from agent_control_spec import ActivatedPolicy
 from agent_control_spec import validate_artifacts as _engine_validate
-from agent_control_spec.authoring import (
-    validate_transform_path as _validate_transform_path,
-)
 
 from .vocabulary import manifest_version
+
+if not hasattr(_agent_control_spec, "AGENT_HOOKS_SPEC"):
+    raise ImportError(
+        "agent-control-spec-generator requires an Agent Hooks 0.8 "
+        "agent-control-spec core (>=0.5.0) providing AGENT_HOOKS_SPEC; "
+        "the installed core appears to speak Agent Hooks 0.1. "
+        "Install matching packages from the checkout or upgrade agent-control-spec."
+    )
+AGENT_HOOKS_SPEC: str = _agent_control_spec.AGENT_HOOKS_SPEC
+_validate_transform_path = importlib.import_module(
+    "agent_control_spec.authoring"
+).validate_transform_path
 
 _REGEX_PROBE_PACKAGE = "acs_generator_regex_probe"
 _SMOKE_TIMESTAMP = "2026-01-01T00:00:00Z"

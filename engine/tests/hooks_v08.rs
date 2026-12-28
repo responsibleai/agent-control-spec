@@ -302,8 +302,8 @@ fn a_timed_binding_without_an_executor_denies_before_dispatch() {
 #[test]
 fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
     use agent_control_spec::wire::{
-        evaluate_hook_request, parse_hook_request, HookBoundaryError, HookIdentity,
-        MissingPointBehavior, PointMismatchBehavior,
+        canonical_json_len, evaluate_hook_request, parse_hook_request, HookBoundaryError,
+        HookIdentity, MissingPointBehavior,
     };
     use std::sync::Mutex;
 
@@ -345,7 +345,6 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
         prepared,
         HookIdentity::StripAndInject(Some("trusted-agent")),
         MissingPointBehavior::FailClosedDeny,
-        PointMismatchBehavior::FailClosedDeny,
         |point, snapshot| {
             let p = point.as_str().parse().unwrap();
             policy.evaluate(p, snapshot)
@@ -365,7 +364,6 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
         prepared,
         HookIdentity::StripAndInject(None),
         MissingPointBehavior::FailClosedDeny,
-        PointMismatchBehavior::FailClosedDeny,
         |_, _| panic!("dispatcher must not run on point mismatch"),
     )
     .unwrap();
@@ -379,7 +377,6 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
         missing.clone(),
         HookIdentity::StripAndInject(None),
         MissingPointBehavior::FailClosedDeny,
-        PointMismatchBehavior::FailClosedDeny,
         |_, _| panic!("dispatcher must not run on missing point"),
     )
     .unwrap();
@@ -393,27 +390,30 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
             missing,
             HookIdentity::PreserveCallerPrepared,
             MissingPointBehavior::BoundaryError,
-            PointMismatchBehavior::UseExplicitPoint,
             |_, _| panic!("dispatcher must not run on missing point"),
         ),
         Err(HookBoundaryError::MissingPoint)
     ));
 
-    // Legacy 0.1 spec, unknown spec, schema-invalid 0.8 wire requests, and inexact numbers
+    // Legacy 0.1 spec, missing spec under StripAndInject, unknown spec,
+    // schema-invalid 0.8 wire requests, and out-of-range/inexact numbers
     // all fail closed with runtime_error:request_invalid before dispatching.
     for invalid_wire in [
+        r#"{"interception_point":"pre_tool_call","tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
         r#"{"spec":"agent-hooks/0.1","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
         r#"{"spec":"agent-hooks/9.9","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
         r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
         r#"{"spec":"agent-hooks/0.8","interception_point":"pre_model_call","timestamp":"2026-01-01T00:00:00Z","model":"string-not-object","messages":[]}"#,
         r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":1.0000000000000000001}}}"#,
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":1e20}}}"#,
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":-1e19}}}"#,
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":18446744073709551616}}}"#,
     ] {
         let prepared = parse_hook_request(invalid_wire, None).unwrap();
         let response = evaluate_hook_request(
             prepared,
             HookIdentity::StripAndInject(None),
             MissingPointBehavior::FailClosedDeny,
-            PointMismatchBehavior::FailClosedDeny,
             |_, _| panic!("dispatcher must not run on invalid 0.8 request: {invalid_wire}"),
         )
         .unwrap();
@@ -424,6 +424,46 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
             "{invalid_wire}"
         );
     }
+
+    // Integral values within i64::MIN..=u64::MAX allow in both decimal and scientific spellings.
+    for valid_wire in [
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":1e19}}}"#,
+        r#"{"spec":"agent-hooks/0.8","interception_point":"pre_tool_call","timestamp":"2026-01-01T00:00:00Z","tool_call":{"id":"c1","name":"demo","args":{"amount":18446744073709551615}}}"#,
+    ] {
+        let prepared = parse_hook_request(valid_wire, Some("pre_tool_call")).unwrap();
+        let response = evaluate_hook_request(
+            prepared,
+            HookIdentity::StripAndInject(None),
+            MissingPointBehavior::BoundaryError,
+            |point, snapshot| {
+                let p = point.as_str().parse().unwrap();
+                policy.evaluate(p, snapshot)
+            },
+        )
+        .unwrap();
+        let parsed: JsonValue = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["verdict"]["decision"], "allow", "{valid_wire}");
+    }
+
+    // Spec-less request with explicit_point also denies under StripAndInject.
+    let spec_less_explicit = parse_hook_request(
+        r#"{"tool_call":{"id":"c1","name":"demo","args":{"amount":10}}}"#,
+        Some("pre_tool_call"),
+    )
+    .unwrap();
+    let spec_less_resp = evaluate_hook_request(
+        spec_less_explicit,
+        HookIdentity::StripAndInject(None),
+        MissingPointBehavior::BoundaryError,
+        |_, _| panic!("dispatcher must not run on spec-less StripAndInject request"),
+    )
+    .unwrap();
+    let spec_less_parsed: JsonValue = serde_json::from_str(&spec_less_resp).unwrap();
+    assert_eq!(spec_less_parsed["verdict"]["decision"], "deny");
+    assert_eq!(
+        spec_less_parsed["verdict"]["reason"],
+        "runtime_error:request_invalid"
+    );
 
     // A spec-bearing request missing interception_point fails closed even when
     // an explicit point is passed; an unknown point name without an explicit
@@ -437,7 +477,6 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
         missing_point_wire,
         HookIdentity::StripAndInject(None),
         MissingPointBehavior::FailClosedDeny,
-        PointMismatchBehavior::FailClosedDeny,
         |_, _| panic!("dispatcher must not run when spec-bearing request omits interception_point"),
     )
     .unwrap();
@@ -456,7 +495,6 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
         unknown_point_wire,
         HookIdentity::StripAndInject(None),
         MissingPointBehavior::FailClosedDeny,
-        PointMismatchBehavior::FailClosedDeny,
         |_, _| panic!("dispatcher must not run on unknown interception_point"),
     )
     .unwrap();
@@ -465,4 +503,49 @@ fn shared_wire_helper_enforces_identity_mismatch_and_precision() {
         unknown_parsed["verdict"]["reason"],
         "runtime_error:intervention_point_unknown"
     );
+
+    // RFC 8785 canonical byte length accounts for canonical number spelling.
+    let ones = format!(r#"{{"ns":[{}]}}"#, vec!["1.0"; 20_000].join(","));
+    assert_eq!(canonical_json_len(&ones).unwrap(), 40_008);
+    let big_exp = format!(r#"{{"ns":[{}]}}"#, vec!["1e20"; 3_100].join(","));
+    assert_eq!(canonical_json_len(&big_exp).unwrap(), 68_208);
+
+    // Every committed Agent Hooks 0.8 bench snapshot passes StripAndInject schema validation.
+    let snapshots_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/bank_agent/snapshots_v08");
+    for point_name in [
+        "agent_startup",
+        "input",
+        "pre_model_call",
+        "post_model_call",
+        "pre_tool_call",
+        "post_tool_call",
+        "output",
+        "agent_shutdown",
+    ] {
+        let raw = std::fs::read_to_string(snapshots_dir.join(format!("{point_name}.json")))
+            .expect("read v08 bench snapshot");
+        let prepared = parse_hook_request(&raw, Some(point_name)).expect("parse v08 snapshot");
+        let mut evaluated = false;
+        let response = evaluate_hook_request(
+            prepared,
+            HookIdentity::StripAndInject(Some("bank-agent-bench")),
+            MissingPointBehavior::BoundaryError,
+            |_point, snapshot| {
+                evaluated = true;
+                assert_eq!(snapshot["agent"]["id"], "bank-agent-bench");
+                agent_control_spec::EvaluationResult {
+                    verdict: agent_control_spec::Verdict::allow(),
+                    policy_input: None,
+                }
+            },
+        )
+        .expect("v08 bench snapshot evaluates");
+        assert!(
+            evaluated,
+            "{point_name} did not reach policy evaluation: {response}"
+        );
+        let parsed: JsonValue = serde_json::from_str(&response).unwrap();
+        assert_eq!(parsed["verdict"]["decision"], "allow", "{point_name}");
+    }
 }

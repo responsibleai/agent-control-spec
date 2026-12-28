@@ -163,12 +163,17 @@ Credential providers/signers and the separate optional Azure adapter remain
 independent of poller/source selection. YAML only selects registered provider
 keys/options, never executable imports.
 
-Managed integration uses capability 2 in both distributions and lazy optional
-exports. Old-core/new-optional low-level imports remain supported; managed access
-fails explicitly. New-core/old-optional valid remote activation raises
-`RemotePolicyDependencyError`, while local activation remains available.
-The polling package requires the core release it is published with, which is the
-first release that carries capability 2. An older published core does not.
+`agent-control-spec-remote-policy` requires an Agent Hooks 0.8
+`agent-control-spec` core exporting `HookVerdict`; importing it against an
+older 0.1 core fails with `ImportError`. Managed integration additionally uses
+capability 2 (`MANAGED_ACTIVATION_API_VERSION == 2`) in both distributions and
+lazy optional exports: managed access against a 0.8 core lacking capability 2
+fails explicitly with `PolicyUsageError`, and a new core with an old optional
+package raises `RemotePolicyDependencyError` on valid remote activation while
+local activation remains available.
+The polling package requires the core release it is published with (starting
+with the `0.5.0` line), which is the first release that carries Agent Hooks 0.8
+and capability 2. An older published `0.4.x` core does not.
 The release checklist is in [RELEASING.md](../RELEASING.md).
 
 ## HTTP request and response

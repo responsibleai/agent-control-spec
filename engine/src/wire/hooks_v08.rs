@@ -14,8 +14,9 @@ pub enum HookIdentity<'a> {
     /// the host-configured `agent_id` when present (Agent Hooks 0.8 §4.1, §4.5).
     StripAndInject(Option<&'a str>),
     /// Preserve the caller-prepared snapshot as-is (used by the C ABI where
-    /// the .NET wrapper already stripped untrusted identity and injected its
-    /// trusted `agentId` before crossing FFI).
+    /// the caller owns identity: the typed .NET paths strip and inject, while
+    /// the string overload passes a host-prepared snapshot through unchanged
+    /// when `agentId` is omitted and strips/injects when configured).
     PreserveCallerPrepared,
 }
 
@@ -25,14 +26,6 @@ pub enum HookIdentity<'a> {
 pub enum MissingPointBehavior {
     BoundaryError,
     FailClosedDeny,
-}
-
-/// How `evaluate_hook_request` handles an explicit `point` that disagrees with
-/// a snapshot-carried `interception_point`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PointMismatchBehavior {
-    FailClosedDeny,
-    UseExplicitPoint,
 }
 
 /// Boundary-level error before or after Agent Hooks 0.8 evaluation.
@@ -94,6 +87,13 @@ pub fn validate_transform_path(path: &str) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
+/// Returns the UTF-8 byte length of `raw` after RFC 8785 (JCS) canonicalization.
+pub fn canonical_json_len(raw: &str) -> Result<usize, String> {
+    let parsed = v08::Json::from_raw_str(raw).map_err(|err| err.to_string())?;
+    let canonical = v08::JsonCanonicalizer::canonicalize(&parsed).map_err(|err| err.to_string())?;
+    Ok(canonical.len())
+}
+
 /// A raw Agent Hooks 0.8 JSON object parsed at the caller boundary before any
 /// worker-thread handoff.
 #[derive(Debug, Clone)]
@@ -129,19 +129,22 @@ pub fn parse_hook_request(
 /// Evaluates a prepared Agent Hooks 0.8 request and returns the schema-validated
 /// `{ "verdict": ... }` wire response JSON.
 ///
-/// Lossy/inexact JSON numbers, non-0.8 `spec` values, and point mismatches fail
-/// closed with `runtime_error:request_invalid` without invoking `evaluate`.
-/// Under [`HookIdentity::StripAndInject`], `spec`-bearing requests are validated
-/// against the point's Agent Hooks 0.8 schema after stripping untrusted
-/// request-supplied identity, and only host-configured `agent_id` is injected.
-/// Bare snapshots without `spec` and [`HookIdentity::PreserveCallerPrepared`]
-/// skip full wire-request schema validation while still enforcing strict
-/// response projection.
+/// Mathematically integral JSON numbers in any spelling (including scientific
+/// notation such as `1e20` or `-1e19`) outside `i64::MIN..=u64::MAX`,
+/// non-integral numbers that cannot round-trip losslessly in `f64`, non-0.8
+/// `spec` values, and point mismatches fail closed with
+/// `runtime_error:request_invalid` without invoking `evaluate`.
+/// Under [`HookIdentity::StripAndInject`], requests must carry
+/// `"spec": "agent-hooks/0.8"` and are validated against the point's Agent
+/// Hooks 0.8 schema after stripping untrusted request-supplied identity, and
+/// only host-configured `agent_id` is injected.
+/// [`HookIdentity::PreserveCallerPrepared`] (C ABI) skips full wire-request
+/// schema validation for host-prepared snapshots while still enforcing strict
+/// point matching and response projection.
 pub fn evaluate_hook_request<F>(
     prepared: PreparedHookRequest,
     identity: HookIdentity<'_>,
     missing_point: MissingPointBehavior,
-    point_mismatch: PointMismatchBehavior,
     evaluate: F,
 ) -> Result<String, HookBoundaryError>
 where
@@ -171,9 +174,7 @@ where
     let point = match prepared.explicit_point {
         Some(expected) => {
             if let Some(existing) = obj.get("interception_point") {
-                if point_mismatch == PointMismatchBehavior::FailClosedDeny
-                    && existing.as_str() != Some(expected.as_str())
-                {
+                if existing.as_str() != Some(expected.as_str()) {
                     return serialize_invalid_hook_request(
                         "interception_point does not match the evaluated point",
                     )
@@ -217,15 +218,17 @@ where
         // Strip untrusted request-supplied identity in place before validating
         // and before injecting trusted host identity.
         apply_trusted_identity(&mut obj, None);
-        if has_spec {
-            let serialized = serde_json::to_string(&obj)
-                .map_err(|e| HookBoundaryError::Serialization(e.to_string()))?;
-            if v08::validate_wire_json(point.metadata().schema_root, &serialized).is_err() {
-                return serialize_invalid_hook_request(
-                    "request does not match the point's Agent Hooks 0.8 schema",
-                )
+        if !has_spec {
+            return serialize_invalid_hook_request("request is missing spec")
                 .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
-            }
+        }
+        let serialized = serde_json::to_string(&obj)
+            .map_err(|e| HookBoundaryError::Serialization(e.to_string()))?;
+        if v08::validate_wire_json(point.metadata().schema_root, &serialized).is_err() {
+            return serialize_invalid_hook_request(
+                "request does not match the point's Agent Hooks 0.8 schema",
+            )
+            .map_err(|e| HookBoundaryError::Serialization(e.to_string()));
         }
         apply_trusted_identity(&mut obj, agent_id);
     }
@@ -269,9 +272,9 @@ pub(crate) fn stream_verdict_decision(
     verdict: &str,
 ) -> Option<v08::Decision> {
     let raw = v08::Json::from_raw_str(verdict).ok()?;
-    // Enforce exact 0.8 numeric admission and canonicalization across the whole verdict.
+    // Enforce exact 0.8 numeric admission across the verdict without rejecting
+    // unknown members or transform payloads that carry 64-bit integers (> 2^53-1).
     raw.to_value().ok()?;
-    v08::JsonCanonicalizer::canonicalize(&raw).ok()?;
     let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw.as_raw_str()).ok()?;
     let decision: v08::Decision = serde_json::from_str(fields.get("decision")?.get()).ok()?;
     if fields.contains_key("transform") != (decision == v08::Decision::Transform)
@@ -280,23 +283,17 @@ pub(crate) fn stream_verdict_decision(
         return None;
     }
 
-    // The stream profile admits a host-authored deny with a valid `host_error:`
-    // identifier, not a malformed `host_error:` suffix or host-authored allow,
-    // transform, or warning. Validate the rest of the verdict unchanged.
+    // The stream profile admits a host-authored deny only with one of the
+    // closed Agent Hooks 0.8 §11 `host_error:` reasons, not a made-up reason
+    // or host-authored allow, transform, or warning.
     let placeholder_reason = to_raw_value("host_error_validated").ok()?;
     if decision == v08::Decision::Deny {
         if let Some(reason) = fields
             .get("reason")
             .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
         {
-            if let Some(suffix) = reason.strip_prefix("host_error:") {
-                let valid_suffix = !suffix.is_empty()
-                    && suffix
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-                if !valid_suffix {
-                    return None;
-                }
+            if reason.starts_with("host_error:") {
+                v08::HostErrorReason::from_wire(&reason)?;
                 fields.insert("reason".to_string(), placeholder_reason.as_ref());
             }
         }
@@ -313,6 +310,10 @@ pub(crate) fn stream_verdict_decision(
         }) {
             return None;
         }
+    }
+    if let Some(approval) = fields.get("approval") {
+        let approval_json = v08::Json::from_raw_str(approval.get()).ok()?;
+        v08::JsonCanonicalizer::canonicalize(&approval_json).ok()?;
     }
     if let Some(evidence) = fields.get("evidence") {
         validate_evidence(evidence).ok()?;

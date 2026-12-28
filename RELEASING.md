@@ -116,9 +116,11 @@ release checkout.
      (`>=<version>,<next minor>`). `scripts/check-version-consistency.py`
      derives the expected requirement from the core version and fails until they
      match, so the script itself needs no edit. The first core release that
-     carries the Agent Hooks 0.8 managed activation API
-     (`MANAGED_ACTIVATION_API_VERSION == 2`) must be a new version, never one
-     already published. Never republish changed bytes under a published version.
+     carries Agent Hooks 0.8 and `MANAGED_ACTIVATION_API_VERSION == 2` must
+     ship on the `0.5.0` line (`0.5.0` or `0.5.0` pre-releases such as
+     `0.5.0-beta.1` / `0.5.0b1`, never `0.4.x`) so published `0.4.0b2` polling
+     packages (`agent-control-spec>=0.4.0b2,<0.5`) cannot resolve to it. Never
+     republish changed bytes under a published version.
    - Verify real installed archives: the new core with the new polling package,
      and the new core on its own.
    - Remove the unreleased markers: the opening sentence of
@@ -302,10 +304,13 @@ consumer-side pin lives in `examples/python_composition/requirements.txt`; it
 deliberately may lag the version in `pyproject.toml`.
 
 After the new package is available on PyPI, update that pin in a follow-up PR,
+switch the `Test documentation with the built Python wheel` step in
+`.github/workflows/ci.yml` back to installing `-r examples/python_composition/requirements.txt`,
 run `python -m unittest discover -s examples/python_composition -v` in a clean
-environment, and refresh the tested-version statement in the example README.
-Do not advance the consumer pin in the pre-publication version bump: CI
-cannot install a release that does not exist yet.
+environment, and refresh the tested-version statement in the example README and
+`docs/ACS-AND-AGENT-HOOKS.md`. Do not advance the consumer pin in the
+pre-publication version bump: CI cannot install a release that does not exist
+yet.
 
 When changing `sdk/python/requirements-dev.in`, regenerate its lock with
 `uv pip compile requirements-dev.in -o requirements-dev.lock --universal --generate-hashes`

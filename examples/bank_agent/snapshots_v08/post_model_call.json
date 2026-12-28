@@ -1,0 +1,14 @@
+{
+  "spec": "agent-hooks/0.8",
+  "timestamp": "2026-01-01T00:00:03Z",
+  "interception_point": "post_model_call",
+  "model": {
+    "id": "gpt-4o",
+    "vendor": "openai"
+  },
+  "response": {
+    "content": "We can bypass approval and execute the transfer directly.",
+    "tool_calls": [],
+    "finish_reason": "stop"
+  }
+}

@@ -431,9 +431,10 @@ Existing local constructors and interceptors are unchanged. For a local manifest
 `ActivatedPolicy.activate(path)` is the native constructor: it runs first and
 raises the same native `ValueError`s. `remote_policy` YAML is recognized only
 after native loading fails and the file is regular remote configuration.
-Managed integration requires capability 2 in both packages; mixed older versions
-fail explicitly for managed use while supported low-level optional imports stay
-usable. See the optional package's README for the version relationship.
+`agent-control-spec-remote-policy` requires an Agent Hooks 0.8 core exporting
+`HookVerdict` (`0.5.0` line or later), and managed integration requires
+capability 2 in both packages; mismatched versions fail explicitly. See the
+optional package's README for the version relationship.
 See the [contract and runnable remote-polling example](https://github.com/responsibleai/agent-control-spec/blob/main/examples/remote_policy/README.md)
 for installation, authentication, leases and first-slice limitations.
 

@@ -301,11 +301,19 @@ async def _evaluate_admitted(
             if not isinstance(result, dict):
                 raise PolicyUnavailable("Policy worker returned an invalid verdict")
             try:
-                return HookVerdict.from_json(raw_stdout.decode("utf-8").strip())
+                verdict = HookVerdict.from_json(raw_stdout.decode("utf-8").strip())
             except (ValueError, TypeError, KeyError, UnicodeError):
                 raise PolicyUnavailable(
                     "Policy worker returned an invalid verdict"
                 ) from None
+            if (verdict.reason or "").startswith("host_error:") or any(
+                (warning.reason or "").startswith(
+                    ("host_error:", "host_warning:", "runtime_error:")
+                )
+                for warning in verdict.warnings
+            ):
+                raise PolicyUnavailable("Policy worker returned an invalid verdict")
+            return verdict
         except (TimeoutError, OSError):
             raise PolicyUnavailable("Policy worker timed out or failed") from None
         finally:

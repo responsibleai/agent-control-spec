@@ -1466,7 +1466,7 @@ mod tests {
     fn only_a_denial_may_carry_a_host_error_reason() {
         for broken in [
             r#"{"decision":"allow","reason":"host_error:interceptor_timeout"}"#,
-            r#"{"decision":"transform","reason":"host_error:interceptor_timeout","transform":{"response":{"content":"[redacted]"}}}"#,
+            r#"{"decision":"transform","reason":"host_error:interceptor_timeout","transform":{"response":{"content":"[redacted]","tool_calls":[],"finish_reason":"stop"}}}"#,
         ] {
             let mut s = session(&["t"], SafetyLevel::Blocking);
             s.observe(RES, 10).expect("observe");
@@ -1494,9 +1494,34 @@ mod tests {
             })
         );
 
+        // Agent Hooks 0.8 §7.5 allows host_error:transform_conflict denies with approval;
+        // an unresolved liftable deny still settles as Denied with its range.
+        let mut s_conflict = session(&["t"], SafetyLevel::Blocking);
+        s_conflict.observe(RES, 10).expect("observe");
+        s_conflict
+            .record_verdict_v08(
+                "t",
+                &span(RES, 0, 10),
+                Some(
+                    r#"{"decision":"deny","reason":"host_error:transform_conflict","approval":{}}"#,
+                ),
+            )
+            .expect("host_error:transform_conflict with approval records as Denied");
+        assert_eq!(
+            s_conflict.end_reason(),
+            Some(&StreamEndReason::Denied {
+                track: StreamTrack::Response,
+                task: "t".to_string(),
+                range: RuneRange { start: 0, end: 10 },
+            })
+        );
+
         for bad in [
             r#"{"decision":"deny","reason":"host_error:"}"#,
             r#"{"decision":"deny","reason":"host_error:BAD!"}"#,
+            r#"{"decision":"deny","reason":"host_error:made_up_reason"}"#,
+            r#"{"decision":"deny","reason":"needs_review","approval":{"ticket":9007199254740993}}"#,
+            r#"{"decision":"allow","evidence":{"id":9007199254740993}}"#,
             r#"{"decision":"transform","transform":{"response":{"content":1.0000000000000000001,"tool_calls":[],"finish_reason":"stop"}}}"#,
         ] {
             let mut s2 = session(&["t"], SafetyLevel::Blocking);
@@ -1508,6 +1533,34 @@ mod tests {
             );
             assert!(s2.is_ended());
         }
+    }
+
+    #[test]
+    fn stream_verdict_admits_large_integers_in_unknown_members_and_transforms() {
+        // Unknown member with > 2^53-1 integer is ignored per Agent Hooks 0.8 §4.5.
+        let mut s_allow = session(&["t"], SafetyLevel::Blocking);
+        s_allow.observe(RES, 10).expect("observe");
+        let unknown_big = r#"{"decision":"allow","future_id":9007199254740993}"#;
+        s_allow
+            .record_verdict_v08("t", &span(RES, 0, 10), Some(unknown_big))
+            .expect("unknown member with > 2^53-1 integer must not fail the stream");
+        assert_eq!(s_allow.advance(StreamTrack::Response), Some(10));
+
+        // Engine-returned transform carrying a 64-bit integer (> 2^53-1) succeeds.
+        let mut s_transform = session(&["t"], SafetyLevel::Blocking);
+        s_transform.observe(RES, 10).expect("observe");
+        let transform_big = r#"{"decision":"transform","transform":{"response":{"content":"[redacted]","tool_calls":[],"finish_reason":"stop","correlation_id":1152921504606846976}}}"#;
+        s_transform
+            .record_verdict_v08("t", &span(RES, 0, 10), Some(transform_big))
+            .expect("transform payload with 64-bit integer must settle as Rewritten");
+        assert_eq!(
+            s_transform.end_reason(),
+            Some(&StreamEndReason::Rewritten {
+                track: StreamTrack::Response,
+                task: "t".to_string(),
+                range: RuneRange { start: 0, end: 10 },
+            })
+        );
     }
 
     #[test]

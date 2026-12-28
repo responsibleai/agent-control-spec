@@ -88,6 +88,32 @@ def test_core_version_bump_must_move_the_polling_requirement(tmp_path):
         module.read_versions()
 
 
+def test_generator_raises_clear_error_when_core_lacks_agent_hooks_spec():
+    import subprocess
+    import sys
+
+    probe = """
+import agent_control_spec as core
+
+delattr(core, "AGENT_HOOKS_SPEC")
+try:
+    import agent_control_spec_generator.validation
+except ImportError as exc:
+    msg = str(exc)
+    assert "AGENT_HOOKS_SPEC" in msg and "0.5.0" in msg, msg
+    raise SystemExit(0)
+raise AssertionError("generator must raise ImportError when AGENT_HOOKS_SPEC is missing")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_setuptools_pin_drift_is_rejected(tmp_path, capsys):
     module = copied_metadata(tmp_path)
     path = tmp_path / ".github/requirements/setuptools.txt"

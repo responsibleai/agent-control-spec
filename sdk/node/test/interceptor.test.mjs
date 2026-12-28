@@ -439,6 +439,15 @@ intervention_points:
   assert.equal(v01.decision, "deny");
   assert.equal(v01.reason, "runtime_error:request_invalid");
 
+  // Missing spec fails closed with runtime_error:request_invalid.
+  const noSpec = await acs.intercept({
+    interception_point: "post_tool_call",
+    tool_call: { id: "c1", name: "read_db", args: {} },
+    tool_result: { value: "x", is_error: false },
+  });
+  assert.equal(noSpec.decision, "deny");
+  assert.equal(noSpec.reason, "runtime_error:request_invalid");
+
   const badModel = await acs.intercept({
     spec: "agent-hooks/0.8",
     timestamp: "2026-01-01T00:00:00Z",
@@ -451,7 +460,238 @@ intervention_points:
   assert.equal(dispatched, 1);
 });
 
-test("StreamSession.recordVerdict accepts valid response extensions and settles on invalid extensions", () => {
+test("reasonless Rego deny and escalate return deny across evaluate, intercept, and interceptSync", async () => {
+  const { ActivatedPolicy } = require("../dist/index.js");
+  const regoPath = path.join(workdir, "reasonless-deny.rego");
+  fs.writeFileSync(
+    regoPath,
+    `package gate
+verdict := {"decision": "deny"} if { input.policy_target.value.content == "deny" }
+verdict := {"decision": "escalate"} if { input.policy_target.value.content == "escalate" }
+default verdict := {"decision": "allow"}
+`,
+    "utf8",
+  );
+  const manifestPath = path.join(workdir, "reasonless-deny.yaml");
+  fs.writeFileSync(
+    manifestPath,
+    `agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  gate:
+    type: rego
+    bundle: reasonless-deny.rego
+    query: data.gate.verdict
+intervention_points:
+  input:
+    policy_target: "$.input"
+    policy:
+      id: gate
+`,
+    "utf8",
+  );
+  const policy = ActivatedPolicy.activate(manifestPath);
+  const acs = AcsInterceptor.fromPath(manifestPath);
+
+  for (const [content, expectApproval] of [
+    ["deny", false],
+    ["escalate", true],
+  ]) {
+    const req = builder().input(content);
+    for (const v of [
+      policy.evaluate("input", req),
+      acs.interceptSync(req),
+      await acs.intercept(req),
+    ]) {
+      assert.equal(v.decision, "deny");
+      assert.equal(v.reason, undefined);
+      if (expectApproval) {
+        assert.ok(v.approval && typeof v.approval === "object");
+      }
+    }
+  }
+});
+
+test("unsafe 64-bit integer in policy transform throws instead of silently rounding", async () => {
+  const { ActivatedPolicy } = require("../dist/index.js");
+  const regoPath = path.join(workdir, "unsafe-int.rego");
+  fs.writeFileSync(
+    regoPath,
+    `package big
+verdict := {
+  "decision": "transform",
+  "transform": {
+    "path": "$target.amount",
+    "value": 9007199254740993
+  }
+}
+`,
+    "utf8",
+  );
+  const manifestPath = path.join(workdir, "unsafe-int.yaml");
+  fs.writeFileSync(
+    manifestPath,
+    `agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  big:
+    type: rego
+    bundle: unsafe-int.rego
+    query: data.big.verdict
+intervention_points:
+  pre_tool_call:
+    policy_target: "$.tool_call.args"
+    policy:
+      id: big
+`,
+    "utf8",
+  );
+  const policy = ActivatedPolicy.activate(manifestPath);
+  const acs = AcsInterceptor.fromPath(manifestPath);
+  const req = builder().preToolCall("c1", "transfer", { amount: 1 });
+
+  assert.throws(() => policy.evaluate("pre_tool_call", req), /safe range/);
+  assert.throws(() => acs.interceptSync(req), /safe range/);
+  await assert.rejects(acs.intercept(req), /safe range/);
+});
+
+test("strict serializer rejects boxed Number(NaN), lossy arrays, BigInt, dispatcher NaN, and blank agentId", async () => {
+  const { ActivatedPolicy } = require("../dist/index.js");
+  const manifestPath = writeCustomPolicyManifest("strict-ser");
+  const policy = ActivatedPolicy.activate(manifestPath, {
+    policyDispatcher: () => ({ decision: "allow" }),
+  });
+
+  // Boxed Number(NaN) and lossy array elements throw TypeError on evaluate.
+  const sparse = [1, , 3]; // eslint-disable-line no-sparse-arrays
+  for (const badArg of [
+    new Number(Number.NaN),
+    new Number(Number.POSITIVE_INFINITY),
+    [1, undefined, 2],
+    sparse,
+    [() => {}],
+    [Symbol("x")],
+  ]) {
+    assert.throws(
+      () =>
+        policy.evaluate(
+          "input",
+          builder().input({ payload: badArg }),
+        ),
+      TypeError,
+    );
+  }
+
+  // Dispatcher returning NaN fails closed with runtime_error:policy_invocation_failed.
+  const nanDispatcher = AcsInterceptor.fromPath(manifestPath, {
+    policyDispatcher: () => ({ decision: "allow", score: Number.NaN }),
+  });
+  const nanVerdict = await nanDispatcher.intercept(builder().input("hello"));
+  assert.equal(nanVerdict.decision, "deny");
+  assert.equal(nanVerdict.reason, "runtime_error:policy_invocation_failed");
+
+  // limits with NaN, boxed Number(NaN), or BigInt throw TypeError.
+  for (const badLimit of [Number.NaN, new Number(Number.NaN), 1n]) {
+    assert.throws(
+      () =>
+        AcsInterceptor.fromPath(manifestPath, {
+          limits: { max_snapshot_bytes: badLimit },
+        }),
+      TypeError,
+    );
+  }
+
+  // bundles with NaN or BigInt throw TypeError.
+  const regoManifestText = `agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  p:
+    type: rego
+    query: data.p.verdict
+intervention_points:
+  input:
+    policy_target: "$.input"
+    policy:
+      id: p
+`;
+  for (const badDoc of [{ n: Number.NaN }, { n: 1n }]) {
+    assert.throws(
+      () =>
+        ActivatedPolicy.activateFromMemory(regoManifestText, {
+          p: {
+            modules: { "p.rego": 'package p\nverdict := {"decision": "allow"}\n' },
+            data: [{ document: badDoc }],
+          },
+        }),
+      TypeError,
+    );
+  }
+
+  // Both activate and activateFromMemory reject blank agentId with RangeError.
+  assert.throws(
+    () => ActivatedPolicy.activate(manifestPath, { agentId: "   " }),
+    RangeError,
+  );
+  assert.throws(
+    () =>
+      ActivatedPolicy.activateFromMemory(
+        regoManifestText,
+        { p: { modules: { "p.rego": 'package p\nverdict := {"decision": "allow"}\n' } } },
+        { agentId: "   " },
+      ),
+    RangeError,
+  );
+});
+
+test("Cedar policies require host-configured agentId and fail closed without it", async () => {
+  const { ActivatedPolicy } = require("../dist/index.js");
+  const cedarPath = path.join(workdir, "allow-agent.cedar");
+  fs.writeFileSync(
+    cedarPath,
+    `permit(
+  principal == Agent::"trusted-cedar-agent",
+  action,
+  resource
+);
+`,
+    "utf8",
+  );
+  const manifestPath = path.join(workdir, "cedar-agent-id.yaml");
+  fs.writeFileSync(
+    manifestPath,
+    `agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  cedar_gate:
+    type: cedar
+    policy_path: allow-agent.cedar
+intervention_points:
+  input:
+    policy_target: "$.input"
+    policy:
+      id: cedar_gate
+`,
+    "utf8",
+  );
+
+  // Without agentId, untrusted request agent is stripped so Cedar fails closed.
+  const noId = ActivatedPolicy.activate(manifestPath);
+  const spoofedReq = {
+    ...builder().input("hello"),
+    agent: { id: "trusted-cedar-agent" },
+  };
+  const denied = noId.evaluate("input", spoofedReq);
+  assert.equal(denied.decision, "deny");
+  assert.equal(denied.reason, "runtime_error:policy_invocation_failed");
+
+  // With matching trusted agentId, Cedar allows even if request carries spoofed id.
+  const withId = AcsInterceptor.fromPath(manifestPath, {
+    agentId: "trusted-cedar-agent",
+  });
+  const allowed = await withId.intercept({
+    ...builder().input("hello"),
+    agent: { id: "spoofed-agent" },
+  });
+  assert.equal(allowed.decision, "allow");
+});
+
+test("StreamSession.recordVerdict accepts valid response extensions and settles on invalid or ambiguous verdicts", () => {
   const { StreamSession } = require("../dist/index.js");
   const config = {
     safetyLevel: "blocking",
@@ -461,7 +701,6 @@ test("StreamSession.recordVerdict accepts valid response extensions and settles 
   ok.observeText("model_generated", "abcd");
   ok.recordVerdict("guard", "model_generated", 0, 4, {
     verdict: { decision: "allow" },
-    decision: "ignored-unknown-outer-member",
     extensions: { acme: { checked: true }, vendor: "v1" },
     future_field: true,
   });
@@ -475,11 +714,29 @@ test("StreamSession.recordVerdict accepts valid response extensions and settles 
   });
   assert.equal(okUndefExt.advance("response"), 4);
 
+  // Inherited `verdict` on prototype must not override an own bare deny verdict.
+  const protoVerdict = Object.assign(
+    Object.create({ verdict: { decision: "allow" } }),
+    { decision: "deny", reason: "blocked" },
+  );
+  const protoSession = new StreamSession(config);
+  protoSession.observeText("model_generated", "abcd");
+  protoSession.recordVerdict("guard", "model_generated", 0, 4, protoVerdict);
+  assert.equal(protoSession.advance("response"), null);
+  assert.equal(protoSession.endReason()?.kind, "denied");
+
+  const sparseBad = [1, , 3]; // eslint-disable-line no-sparse-arrays
   for (const badEnvelope of [
+    { decision: "deny", reason: "blocked", verdict: { decision: "allow" } },
+    { verdict: { decision: "allow" }, decision: "ignored-unknown-outer-member" },
+    { decision: "allow", evidence: { x: new Number(Number.NaN) } },
+    { decision: "allow", evidence: { arr: [1, undefined] } },
+    { decision: "allow", evidence: { arr: sparseBad } },
     { verdict: { decision: "allow" }, extensions: { BadKey: {} } },
     { verdict: { decision: "allow" }, extensions: null },
     { verdict: { decision: "allow" }, extensions: { acme: { x: Number.NaN } } },
     { verdict: { decision: "allow" }, extensions: { acme: { n: Number.MAX_SAFE_INTEGER + 1 } } },
+    { verdict: { decision: "allow" }, extensions: { acme: { n: new Number(2 ** 53) } } },
     { verdict: { decision: "allow" }, extensions: { acme: "\uD800" } },
     { verdict: { decision: "allow" }, extensions: { acme: "x".repeat(70_000) } },
   ]) {
@@ -489,5 +746,6 @@ test("StreamSession.recordVerdict accepts valid response extensions and settles 
       bad.recordVerdict("guard", "model_generated", 0, 4, badEnvelope),
     );
     assert.equal(bad.advance("response"), null);
+    assert.equal(bad.isEnded(), true);
   }
 });

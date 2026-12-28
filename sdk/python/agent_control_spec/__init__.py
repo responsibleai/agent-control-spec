@@ -37,8 +37,9 @@ from agent_control_spec.hooks import (
     Decision,
     HookResponse,
     HookVerdict,
+    HookWarning,
     InterceptionPoint,
-    Warning,
+    _thaw_json_value,  # pyright: ignore[reportPrivateUsage]
     _validate_extensions,  # pyright: ignore[reportPrivateUsage]
 )
 from agent_control_spec.hooks import (
@@ -71,6 +72,7 @@ __all__ = [
     "Decision",
     "HookResponse",
     "HookVerdict",
+    "HookWarning",
     "InterceptionPoint",
     "ManagedPolicyUsageError",
     "ManifestInvalidError",
@@ -83,7 +85,6 @@ __all__ = [
     "StreamSession",
     "TelemetryEvent",
     "ValidationDiagnostic",
-    "Warning",
     "__version__",
     "merge_manifests",
     "parse_manifest",
@@ -758,8 +759,10 @@ class StreamSession:
 
         ``verdict`` may be a :class:`HookVerdict`, a :class:`HookResponse`,
         a 0.8 verdict wire mapping, or a 0.8 ``{"verdict": ...}`` response
-        envelope mapping. Hosts are responsible for correlating the
-        originating evaluation point, task, and span offsets to this call.
+        envelope mapping. A mapping carrying both ``decision`` and
+        ``verdict`` is ambiguous and settles the stream closed with
+        ``host_error:verdict_invalid``. Hosts are responsible for correlating
+        the originating evaluation point, task, and span offsets to this call.
         Any malformed, wrong-point, or unserializable verdict settles the
         stream closed with ``host_error:verdict_invalid`` and raises
         :class:`ValueError`.
@@ -770,19 +773,23 @@ class StreamSession:
         if isinstance(verdict, HookVerdict):
             try:
                 raw_json = verdict.to_wire_json()
-            except (TypeError, ValueError, RecursionError, RuntimeError):
+            except Exception:  # noqa: BLE001 - fail closed into native settlement
                 raw_json = None
         elif isinstance(verdict, Mapping):
             try:
                 if "verdict" in verdict:
+                    if "decision" in verdict:
+                        raise ValueError(
+                            "stream verdict mapping must not carry both 'decision' and 'verdict'"
+                        )
                     _validate_extensions(verdict)
                     inner = verdict["verdict"]
                     if not isinstance(inner, Mapping):
                         raise TypeError("hook response 'verdict' must be a JSON object")
-                    raw_json = json.dumps(inner, allow_nan=False)
+                    raw_json = json.dumps(_thaw_json_value(inner), allow_nan=False)
                 else:
-                    raw_json = json.dumps(verdict, allow_nan=False)
-            except (TypeError, ValueError, RecursionError, RuntimeError):
+                    raw_json = json.dumps(_thaw_json_value(verdict), allow_nan=False)
+            except Exception:  # noqa: BLE001 - fail closed into native settlement
                 raw_json = None
         else:
             # Always enter native settlement so a malformed verdict never

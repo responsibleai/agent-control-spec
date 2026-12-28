@@ -53,12 +53,19 @@ RUNES = 3
 
 # A pre_tool_call context the fixture manifest denies.
 DENY_CONTEXT = {
+    "spec": "agent-hooks/0.8",
+    "timestamp": "2026-01-01T00:00:00Z",
     "interception_point": "pre_tool_call",
-    "tool_call": {"name": "shell", "args": {"cmd": "rm -rf /"}},
+    "tool_call": {"id": "call-1", "name": "shell", "args": {"cmd": "rm -rf /"}},
 }
 
 # An input context the fixture manifest allows.
-ALLOW_CONTEXT = {"interception_point": "input", "input": "hello"}
+ALLOW_CONTEXT = {
+    "spec": "agent-hooks/0.8",
+    "timestamp": "2026-01-01T00:00:00Z",
+    "interception_point": "input",
+    "input": {"role": "user", "content": "hello"},
+}
 
 # Built rather than written literally. A repo guard scans committed files
 # for the version key and validates whatever follows it, and a Python
@@ -253,7 +260,7 @@ fn hook(
     let runtime = Runtime::new(manifest, dispatcher, Arc::new(BindingPolicyDispatcher::new()))
         .expect("hooks runtime");
     let ctx: serde_json::Value =
-        serde_json::from_str(r#"{"interception_point":"input","input":"hello"}"#).expect("ctx");
+        serde_json::from_str(r#"{"spec":"agent-hooks/0.8","timestamp":"2026-01-01T00:00:00Z","interception_point":"input","input":{"role":"user","content":"hello"}}"#).expect("ctx");
     let verdict = runtime.evaluate(&ctx).verdict;
     (
         format!("{:?}", verdict.decision).to_lowercase(),
@@ -338,7 +345,10 @@ fn dependency_case(path: &str, blocked: bool) -> serde_json::Value {
         policy.clone(),
     ).expect("dependency runtime");
     let verdict = runtime.evaluate(&serde_json::json!({
-        "interception_point": "input", "input": { "blocked": blocked },
+        "spec": "agent-hooks/0.8",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "interception_point": "input",
+        "input": { "role": "user", "content": { "blocked": blocked } },
     })).verdict;
     let calls = annotator.calls.lock().expect("calls").clone();
     let judge = policy.judge.lock().expect("judge").clone();
@@ -583,7 +593,16 @@ def rust(legacy_manifest: Path) -> dict:
         .replace("LEGACY_VERSION", json.dumps(LEGACY_VERSION))
         .replace(
             "BIG_CTX",
-            json.dumps(json.dumps({"interception_point": "input", "input": BIG_INPUT})),
+            json.dumps(
+                json.dumps(
+                    {
+                        "spec": "agent-hooks/0.8",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "interception_point": "input",
+                        "input": {"role": "user", "content": BIG_INPUT},
+                    }
+                )
+            ),
         )
     )
     (work / "Cargo.toml").write_text(
@@ -673,7 +692,12 @@ class _Broken:
 
 def _hook(dispatcher):
     i = AcsInterceptor({str(HOOKS_MANIFEST)!r}, annotator_dispatcher=dispatcher)
-    v = i.intercept({{"interception_point": "input", "input": "hello"}})
+    v = i.intercept({{
+        "spec": "agent-hooks/0.8",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "interception_point": "input",
+        "input": {{"role": "user", "content": "hello"}},
+    }})
     return (str(getattr(v.decision, "value", v.decision)).lower(), v.reason)
 
 def dependency_case(path, blocked):
@@ -706,7 +730,12 @@ def dependency_case(path, blocked):
         }}
 
     runtime = AcsInterceptor(path, annotator_dispatcher=annotate, policy_dispatcher=evaluate)
-    verdict = runtime.intercept({{"interception_point": "input", "input": {{"blocked": blocked}}}})
+    verdict = runtime.intercept({{
+        "spec": "agent-hooks/0.8",
+        "timestamp": "2026-01-01T00:00:00Z",
+        "interception_point": "input",
+        "input": {{"role": "user", "content": {{"blocked": blocked}}}},
+    }})
     return {{"calls": calls, "judge": seen_judge, "decision": decision(verdict), "reason": verdict.reason}}
 
 _supported_versions = sorted(supported_manifest_versions())
@@ -731,7 +760,12 @@ _art_only = validate_artifacts({REGO_MANIFEST!r})
 _art_good = validate_artifacts({REGO_MANIFEST!r}, {GOOD_BUNDLES!r})
 _art_bad = validate_artifacts({REGO_MANIFEST!r}, {BAD_BUNDLES!r})
 
-_big_ctx = {{"interception_point": "input", "input": {BIG_INPUT!r}}}
+_big_ctx = {{
+    "spec": "agent-hooks/0.8",
+    "timestamp": "2026-01-01T00:00:00Z",
+    "interception_point": "input",
+    "input": {{"role": "user", "content": {BIG_INPUT!r}}},
+}}
 _lim_default = AcsInterceptor({str(HOOKS_MANIFEST)!r}, annotator_dispatcher=_Classifier(1)).intercept(_big_ctx)
 _res = StreamSession(safety_level="blocking", response_tasks=["pii"])
 _res.observe_text("model_generated", "hello")
@@ -822,7 +856,12 @@ const completion = session.finish();
 
 function hook(d) {{
   const i = acs.AcsInterceptor.fromPath({json.dumps(str(HOOKS_MANIFEST))}, {{ annotatorDispatcher: d }});
-  const v = i.interceptSync({{ interception_point: 'input', input: 'hello' }});
+  const v = i.interceptSync({{
+    spec: 'agent-hooks/0.8',
+    timestamp: '2026-01-01T00:00:00Z',
+    interception_point: 'input',
+    input: {{ role: 'user', content: 'hello' }},
+  }});
   return [String(v.decision).toLowerCase(), v.reason ?? null];
 }}
 function dependencyCase(path, blocked) {{
@@ -850,7 +889,12 @@ function dependencyCase(path, blocked) {{
     return {{ decision: judge.blocked ? 'deny' : 'allow', reason: judge.basis }};
   }};
   const runtime = acs.AcsInterceptor.fromPath(path, {{ annotatorDispatcher, policyDispatcher }});
-  const verdict = runtime.interceptSync({{ interception_point: 'input', input: {{ blocked }} }});
+  const verdict = runtime.interceptSync({{
+    spec: 'agent-hooks/0.8',
+    timestamp: '2026-01-01T00:00:00Z',
+    interception_point: 'input',
+    input: {{ role: 'user', content: {{ blocked }} }},
+  }});
   return {{ calls, judge, decision: String(verdict.decision).toLowerCase(), reason: verdict.reason ?? null }};
 }}
 const supportedVersions = [...acs.supportedManifestVersions()].sort();
@@ -879,7 +923,12 @@ const res = new acs.StreamSession({{ safetyLevel: 'blocking', responseTasks: ['p
 res.observeText('model_generated', 'hello');
 const resDone = res.finish();
 
-const bigCtx = {{ interception_point: 'input', input: {json.dumps(BIG_INPUT)} }};
+const bigCtx = {{
+  spec: 'agent-hooks/0.8',
+  timestamp: '2026-01-01T00:00:00Z',
+  interception_point: 'input',
+  input: {{ role: 'user', content: {json.dumps(BIG_INPUT)} }},
+}};
 const limDefault = acs.AcsInterceptor
   .fromPath({json.dumps(str(HOOKS_MANIFEST))}, {{ annotatorDispatcher: () => ({{ severity: 1 }}) }})
   .interceptSync(bigCtx);
@@ -1033,7 +1082,10 @@ static object DependencyCase(string path, bool blocked)
         });
     var contextJson = JsonSerializer.Serialize(new
     {
-        interception_point = "input", input = new { blocked },
+        spec = "agent-hooks/0.8",
+        timestamp = "2026-01-01T00:00:00Z",
+        interception_point = "input",
+        input = new { role = "user", content = new { blocked } },
     });
     var (decision, reason) = VerdictOf(
         runtime.InterceptAsync(Call(InterceptionPoint.Input, contextJson)).GetAwaiter().GetResult());
@@ -1166,14 +1218,28 @@ def dotnet(legacy_manifest: Path) -> dict:
             .replace(
                 "BIG_CTX",
                 json.dumps(
-                    json.dumps({"interception_point": "input", "input": BIG_INPUT})
+                    json.dumps(
+                        {
+                            "spec": "agent-hooks/0.8",
+                            "timestamp": "2026-01-01T00:00:00Z",
+                            "interception_point": "input",
+                            "input": {"role": "user", "content": BIG_INPUT},
+                        }
+                    )
                 ),
             )
             .replace("SMALL_CAP", json.dumps(json.dumps(SMALL_CAP)))
             .replace(
                 "__BIGCTX__",
                 json.dumps(
-                    json.dumps({"interception_point": "input", "input": BIG_INPUT})
+                    json.dumps(
+                        {
+                            "spec": "agent-hooks/0.8",
+                            "timestamp": "2026-01-01T00:00:00Z",
+                            "interception_point": "input",
+                            "input": {"role": "user", "content": BIG_INPUT},
+                        }
+                    )
                 ),
             )
             .replace("__SMALLCAP__", json.dumps(json.dumps(SMALL_CAP)))

@@ -98,6 +98,27 @@ else:
     assert result.returncode == 0, result.stderr
 
 
+def test_import_fails_against_core_without_hook_verdict() -> None:
+    probe = """
+import agent_control_spec as core
+
+delattr(core, "HookVerdict")
+try:
+    import agent_control_spec_remote_policy
+except ImportError:
+    raise SystemExit(0)
+raise AssertionError("remote-policy must fail to import without HookVerdict")
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_host_custom_factories_keep_auth_independent_and_start_only_on_entry(
     tmp_path: Path,
 ) -> None:

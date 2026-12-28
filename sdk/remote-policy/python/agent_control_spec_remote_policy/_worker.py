@@ -88,7 +88,8 @@ def main() -> int:
         bundles = validate_acs_artifacts(manifest, request["bundles"])
         policy = ActivatedPolicy.from_memory(manifest, bundles, agent_id=agent_id)
         verdict = policy.evaluate(point, context)
-        print(verdict.to_wire_json())
+        sys.stdout.buffer.write(verdict.to_wire_json().encode("utf-8") + b"\n")
+        sys.stdout.buffer.flush()
         return 0
     except (PolicyError, ValueError, TypeError, RuntimeError):
         print('{"error":"evaluation_failed"}')

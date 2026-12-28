@@ -27,9 +27,9 @@ mod hooks_v08;
 pub(crate) use hooks_v08::stream_verdict_decision;
 pub(crate) use hooks_v08::{apply_trusted_identity, deny_hook_response};
 pub use hooks_v08::{
-    evaluate_hook_request, parse_hook_request, serialize_hook_response,
+    canonical_json_len, evaluate_hook_request, parse_hook_request, serialize_hook_response,
     serialize_invalid_hook_request, validate_agent_id, validate_transform_path, HookBoundaryError,
-    HookIdentity, MissingPointBehavior, PointMismatchBehavior, PreparedHookRequest,
+    HookIdentity, MissingPointBehavior, PreparedHookRequest,
 };
 
 #[cfg(feature = "streaming")]

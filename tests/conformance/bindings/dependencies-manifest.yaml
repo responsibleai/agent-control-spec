@@ -10,7 +10,7 @@ annotators:
     type: classifier
 intervention_points:
   input:
-    policy_target: "$snap.input"
+    policy_target: "$snap.input.content"
     annotations:
       judge:
         from: "$target"

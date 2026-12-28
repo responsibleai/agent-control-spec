@@ -4,9 +4,9 @@
 //
 //   cd sdk/node && npm run bench
 //
-// Workload: examples/bank_agent — the real Rego bundle, the committed
-// snapshots, all eight intervention points. It runs against
-// `manifest.bench.yaml`, the annotator-free variant of the example
+// Workload: examples/bank_agent — the Agent Hooks 0.8 Rego bundle, the
+// committed 0.8 snapshots, all eight intervention points. It runs against
+// `manifest.v08.bench.yaml`, the annotator-free 0.8 variant of the example
 // manifest: every annotator type calls an HTTP endpoint, which a
 // zero-config binding cannot serve, so under `manifest.yaml` every
 // evaluation would fail closed at annotation and this would time the
@@ -30,7 +30,9 @@ const require = createRequire(import.meta.url);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.resolve(HERE, "..", "dist", "index.js");
 const BANK_AGENT = path.resolve(HERE, "..", "..", "..", "examples", "bank_agent");
-const MANIFEST = path.join(BANK_AGENT, "manifest.bench.yaml");
+const MANIFEST = path.join(BANK_AGENT, "manifest.v08.bench.yaml");
+const SNAPSHOT_DIR = path.join(BANK_AGENT, "snapshots_v08");
+const BENCH_AGENT_ID = "bank-agent-bench";
 
 // Fixed, not adaptive: a benchmark whose iteration count moves with the
 // machine cannot be compared across runs.
@@ -53,7 +55,7 @@ const POINTS = [
 
 const { ActivatedPolicy } = require(DIST);
 const SNAPSHOTS = POINTS.map((point) =>
-  JSON.parse(fs.readFileSync(path.join(BANK_AGENT, "snapshots", `${point}.json`), "utf8")),
+  JSON.parse(fs.readFileSync(path.join(SNAPSHOT_DIR, `${point}.json`), "utf8")),
 );
 
 const ms = (ns) => Number(ns) / 1e6;
@@ -89,7 +91,7 @@ function table(title, rows) {
 // family has already once timed exactly that while printing plausible
 // figures.
 {
-  const probe = ActivatedPolicy.activate(MANIFEST);
+  const probe = ActivatedPolicy.activate(MANIFEST, { agentId: BENCH_AGENT_ID });
   for (let k = 0; k < POINTS.length; k += 1) {
     const { reason } = probe.evaluate(POINTS[k], SNAPSHOTS[k]);
     if (typeof reason === "string" && reason.startsWith("runtime_error")) {
@@ -102,7 +104,7 @@ function table(title, rows) {
   }
 }
 
-const cold = time(() => ActivatedPolicy.activate(MANIFEST));
+const cold = time(() => ActivatedPolicy.activate(MANIFEST, { agentId: BENCH_AGENT_ID }));
 const policy = cold.value;
 const firstEvaluate = time(() => policy.evaluate(POINTS[1], SNAPSHOTS[1]));
 
@@ -113,7 +115,9 @@ const firstEvaluate = time(() => policy.evaluate(POINTS[1], SNAPSHOTS[1]));
 // cross-activation cache the runtime does not have.
 const repeatActivations = [];
 for (let i = 0; i < REPEAT_ACTIVATIONS; i += 1) {
-  repeatActivations.push(time(() => ActivatedPolicy.activate(MANIFEST)).ns);
+  repeatActivations.push(
+    time(() => ActivatedPolicy.activate(MANIFEST, { agentId: BENCH_AGENT_ID })).ns,
+  );
 }
 repeatActivations.sort(ascending);
 
@@ -152,8 +156,9 @@ async function concurrentThroughput() {
     () =>
       new Worker(new URL("./evaluate-worker.mjs", import.meta.url), {
         workerData: {
-          bankAgent: BANK_AGENT,
+          snapshotDir: SNAPSHOT_DIR,
           manifest: MANIFEST,
+          agentId: BENCH_AGENT_ID,
           dist: DIST,
           points: POINTS,
           iterations: EVALUATIONS_PER_WORKER,

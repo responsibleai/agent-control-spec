@@ -48,7 +48,7 @@ report a vulnerability.
 | --- | --- |
 | `engine/` | Rust evaluation core (`agent-control-spec` crate): manifest, dispatchers, annotators, policy-output normalization, and the Agent Hooks 0.8 binding (`ActivatedPolicy::register_hooks`) |
 | `sdk/ffi/` | C ABI over the engine (`agent-control-spec-ffi`), which the .NET binding calls |
-| `sdk/python/` | Python binding: `agent_control_spec` package wrapping the engine as an `agent_hooks` interceptor |
+| `sdk/python/` | Python binding: `agent_control_spec` package exposing an Agent Hooks 0.8 interceptor over the engine |
 | `sdk/remote-policy/python/` | Optional `agent-control-spec-remote-policy` Python distribution for remote policy downloads and pluggable authentication; not installed with the base SDK |
 | `sdk/node/` | Node binding: `@responsibleai/agent-control-spec` |
 | `sdk/dotnet/` | .NET binding: `ResponsibleAI.AgentControlSpec` |
@@ -130,10 +130,12 @@ example, 0.8 uses `$snap.messages` at `pre_model_call` and `$snap.response` at
 field. Pass a host-configured agent ID for Cedar or policies that read
 `$snap.agent`; ACS ignores identity supplied in the request.
 The emitter rejects unsupported numbers with `host_error:context_invalid`.
-If a number reaches ACS but cannot be represented without rounding, ACS
-denies it with `runtime_error:request_invalid`. Neither case reaches policy
-dispatch. Unchanged numbers in an accepted whole-member transform retain
-their JSON spelling.
+If a number reaches ACS and is an integral value outside `i64::MIN..=u64::MAX`
+(in any spelling, including scientific notation such as `1e20` or `-1e19`) or
+a non-integral float that cannot round-trip losslessly in `f64`, ACS denies it
+with `runtime_error:request_invalid`. Neither case reaches policy dispatch.
+Unchanged numbers in an accepted whole-member transform retain their JSON
+spelling.
 
 On a Tokio host, enable ACS's `tokio` feature so the emitter can time out
 while evaluation runs on a blocking worker. Each binding admits up to eight

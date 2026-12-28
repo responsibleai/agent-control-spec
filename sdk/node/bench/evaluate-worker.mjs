@@ -12,16 +12,16 @@ import { createRequire } from "node:module";
 import { parentPort, workerData } from "node:worker_threads";
 
 const require = createRequire(import.meta.url);
-const { bankAgent, manifest, dist, points, iterations } = workerData;
+const { snapshotDir, manifest, agentId, dist, points, iterations } = workerData;
 
 try {
   const { ActivatedPolicy } = require(dist);
   const snapshots = points.map((point) =>
-    JSON.parse(fs.readFileSync(path.join(bankAgent, "snapshots", `${point}.json`), "utf8")),
+    JSON.parse(fs.readFileSync(path.join(snapshotDir, `${point}.json`), "utf8")),
   );
 
   const activationStarted = process.hrtime.bigint();
-  const policy = ActivatedPolicy.activate(manifest);
+  const policy = ActivatedPolicy.activate(manifest, { agentId });
   const activationMs = Number(process.hrtime.bigint() - activationStarted) / 1e6;
 
   // Warm this thread's own code paths, so the measured window is steady

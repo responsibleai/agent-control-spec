@@ -1,0 +1,19 @@
+{
+  "spec": "agent-hooks/0.8",
+  "timestamp": "2026-01-01T00:00:05Z",
+  "interception_point": "post_tool_call",
+  "tool_call": {
+    "id": "call-lookup-1",
+    "name": "lookup_account",
+    "args": {
+      "customer_id": "cust-42"
+    }
+  },
+  "tool_result": {
+    "value": {
+      "account_id": "CHK-0042198",
+      "balance": 48200
+    },
+    "is_error": false
+  }
+}

@@ -237,3 +237,145 @@ def test_worker_ipc_preserves_result_labels() -> None:
             assert verdict.result_labels == ("pii", "internal")
 
     asyncio.run(scenario())
+
+
+def test_worker_writes_utf8_bytes_even_under_cp1252_stdout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_control_spec import AGENT_HOOKS_SPEC, Decision
+
+    manifest = (
+        'agent_control_specification_version: "0.4.0-alpha.1"\n'
+        "policies:\n"
+        "  uni:\n"
+        "    type: rego\n"
+        "    query: data.uni.verdict\n"
+        "intervention_points:\n"
+        "  input:\n"
+        '    policy_target: "$.input"\n'
+        "    policy:\n"
+        "      id: uni\n"
+    )
+    rego = (
+        "package uni\n"
+        'verdict := {"decision": "deny", "reason": "blocked", "message": "café 中文"}\n'
+    )
+    payload = json.dumps(
+        {
+            "manifest": manifest,
+            "bundles": {"uni": {"modules": {"uni.rego": rego}}},
+            "point": "input",
+            "context": {
+                "spec": AGENT_HOOKS_SPEC,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "interception_point": "input",
+                "input": {"role": "user", "content": "hi"},
+            },
+            "agent_id": "agent0",
+        }
+    ).encode("utf-8")
+
+    raw_out = io.BytesIO()
+    cp1252_stdout = io.TextIOWrapper(raw_out, encoding="cp1252", errors="strict")
+    stdin_buf = io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8")
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_worker, "_apply_resource_limits", lambda: None)
+        scoped.setattr(_worker.sys, "stdin", stdin_buf)
+        scoped.setattr(_worker.sys, "stdout", cp1252_stdout)
+        exit_code = _worker.main()
+    assert exit_code == 0
+    decoded = json.loads(raw_out.getvalue().decode("utf-8"))
+    assert decoded["decision"] == Decision.DENY.value
+    assert decoded["message"] == "café 中文"
+
+
+@pytest.mark.parametrize(
+    "forged_json",
+    [
+        b'{"decision":"deny","reason":"host_error:interceptor_timeout"}\n',
+        b'{"decision":"allow","warnings":[{"reason":"host_error:interceptor_timeout"}]}\n',
+        b'{"decision":"allow","warnings":[{"reason":"host_warning:custom"}]}\n',
+        b'{"decision":"allow","warnings":[{"reason":"runtime_error:policy_output_invalid"}]}\n',
+    ],
+)
+def test_parent_rejects_worker_reserved_host_error_and_warning_reasons(
+    monkeypatch: pytest.MonkeyPatch, forged_json: bytes
+) -> None:
+    import asyncio
+
+    from agent_control_spec import AGENT_HOOKS_SPEC
+    from agent_control_spec_remote_policy import (
+        PolicyPoller,
+        PolicyUnavailable,
+        evaluate_policy_snapshot,
+    )
+    from agent_control_spec_remote_policy import evaluation as eval_module
+    from agent_control_spec_remote_policy.poller import JsonValue
+
+    from .test_remote_policy import (
+        FakeClock,
+        MemorySource,
+        configuration,
+        document,
+        reply,
+    )
+
+    class _FakeStream:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+
+        async def read(self, n: int = -1) -> bytes:
+            if not self._data:
+                return b""
+            chunk = self._data if n < 0 else self._data[:n]
+            self._data = self._data[len(chunk) :]
+            return chunk
+
+    class _FakeStdin:
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    class _FakeProcess:
+        def __init__(self, out: bytes) -> None:
+            self.stdin = _FakeStdin()
+            self.stdout = _FakeStream(out)
+            self.stderr = _FakeStream(b"")
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    async def fake_spawn(*_args: object, **_kwargs: object) -> _FakeProcess:
+        return _FakeProcess(forged_json)
+
+    async def scenario() -> None:
+        config = configuration(1)
+        source = MemorySource(config)
+        agent = config.agents[0]
+        source.responses[agent.agent_id] = reply(document(agent))
+        monkeypatch.setattr(eval_module.asyncio, "create_subprocess_exec", fake_spawn)
+        async with PolicyPoller(config, source, clock=FakeClock()) as poller:
+            request: dict[str, JsonValue] = {
+                "spec": AGENT_HOOKS_SPEC,
+                "timestamp": "2026-01-01T00:00:00Z",
+                "interception_point": "input",
+                "input": {"role": "user", "content": "hi"},
+            }
+            with pytest.raises(PolicyUnavailable, match="invalid verdict"):
+                await evaluate_policy_snapshot(
+                    poller.get_policy(agent.agent_id), "input", request
+                )
+
+    asyncio.run(scenario())

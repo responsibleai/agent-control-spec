@@ -388,7 +388,18 @@ def test_full_native_verdict_and_enforced_target(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("agent", [None, "agent0", {}, {"id": 1}, {"id": "other"}])
+@pytest.mark.parametrize(
+    "agent",
+    [
+        None,
+        "agent0",
+        {},
+        {"id": 1},
+        {"id": "other"},
+        {"id": "agent0"},
+        {"id": "agent1"},
+    ],
+)
 def test_malformed_identity_cannot_select_another_agent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: object
 ) -> None:
@@ -405,6 +416,63 @@ def test_malformed_identity_cannot_select_another_agent(
             with pytest.raises(PolicyValidationError, match="scope"):
                 await control.intercept(invalid)
             assert control.in_flight == 0
+
+    asyncio.run(scenario())
+
+
+def test_trusted_host_identity_overrides_spoofed_request_agent_for_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_control_spec import AsyncPolicyEvaluator
+    from agent_control_spec.loading import PolicyEvaluation
+
+    seen_contexts: list[dict[str, object]] = []
+
+    class _Done:
+        def __init__(self, verdict: HookVerdict) -> None:
+            self.verdict = verdict
+
+        def assert_current(self) -> None:
+            pass
+
+    class _RecordingEvaluator:
+        async def evaluate(
+            self, point: str, context: Mapping[str, object]
+        ) -> PolicyEvaluation:
+            seen_contexts.append(dict(context))
+            return _Done(HookVerdict.allow())
+
+    class _Loader:
+        def is_remote_configuration(self, configuration_yaml: str) -> bool:
+            try:
+                parsed = json.loads(configuration_yaml)
+            except json.JSONDecodeError:
+                return configuration_yaml.lstrip().startswith("remote_policy:")
+            return isinstance(parsed, dict) and "remote_policy" in parsed
+
+        @asynccontextmanager
+        async def open(
+            self, configuration_yaml: str
+        ) -> AsyncGenerator[AsyncPolicyEvaluator, None]:
+            yield _RecordingEvaluator()
+
+    async def scenario() -> None:
+        config = configuration(1)
+        policy = ActivatedPolicy.activate(
+            str(write_config(tmp_path, config)),
+            remote_loader=_Loader(),
+            agent_id="trusted",
+        )
+        async with AsyncAcsInterceptor(policy) as control:
+            spoofed: dict[str, object] = dict(context("spoofed"))
+            spoofed["agent"] = {"id": "spoofed"}
+            spoofed["envelope"] = {"agent": {"id": "spoofed-env"}}
+            verdict = await control.intercept(spoofed)
+            assert verdict.decision is Decision.ALLOW
+        assert len(seen_contexts) == 1
+        assert seen_contexts[0].get("agent") == {"id": "trusted"}
+        env = seen_contexts[0].get("envelope")
+        assert isinstance(env, dict) and "agent" not in env
 
     asyncio.run(scenario())
 

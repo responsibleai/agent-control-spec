@@ -32,7 +32,7 @@ if TYPE_CHECKING:
 if getattr(agent_control_spec, "MANAGED_ACTIVATION_API_VERSION", None) != 2:
     raise PolicyUsageError(
         "Managed activation requires agent-control-spec with managed activation API 2; "
-        "install a compatible core release. Low-level polling remains available."
+        "install a compatible core release."
     )
 
 _LOG = logging.getLogger(__name__)

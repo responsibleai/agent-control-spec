@@ -16,7 +16,7 @@ use agent_control_spec::dispatchers::{
 };
 use agent_control_spec::runtime::PolicyDispatcher;
 use agent_control_spec::telemetry::{NoopTelemetrySink, TelemetryEvent, TelemetrySink};
-use agent_control_spec::wire::{self, HookIdentity, MissingPointBehavior, PointMismatchBehavior};
+use agent_control_spec::wire::{self, HookIdentity, MissingPointBehavior};
 use agent_control_spec::{
     ActivatedPolicy, InMemoryRegoBundle, InterceptionPoint, JsonValue, Limits, Manifest,
     PreparedPolicyInvocation, Runtime, RuntimeError, SegmentOutcome, StreamError, StreamSession,
@@ -626,7 +626,6 @@ pub fn intercept(
         prepared,
         HookIdentity::StripAndInject(handle.agent_id.as_deref()),
         MissingPointBehavior::FailClosedDeny,
-        PointMismatchBehavior::FailClosedDeny,
         |_point, snapshot| handle.runtime.evaluate(&snapshot),
     )
     .map_err(|e| err(e.to_string()))
@@ -676,7 +675,6 @@ pub fn intercept_async<'env>(
                     prepared,
                     HookIdentity::StripAndInject(agent_id.as_deref()),
                     MissingPointBehavior::FailClosedDeny,
-                    PointMismatchBehavior::FailClosedDeny,
                     |_point, snapshot| runtime.evaluate(&snapshot),
                 )
             }))
@@ -856,7 +854,6 @@ pub fn policy_evaluate(
         prepared,
         HookIdentity::StripAndInject(handle.agent_id.as_deref()),
         MissingPointBehavior::BoundaryError,
-        PointMismatchBehavior::FailClosedDeny,
         |v08_point, snapshot| {
             let parsed: InterceptionPoint = v08_point
                 .as_str()

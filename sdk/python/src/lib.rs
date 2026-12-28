@@ -17,9 +17,7 @@ use agent_control_spec::dispatchers::{
 use agent_control_spec::policy::PreparedPolicyInvocation;
 use agent_control_spec::runtime::PolicyDispatcher;
 use agent_control_spec::telemetry::{NoopTelemetrySink, TelemetryEvent, TelemetrySink};
-use agent_control_spec::wire::{
-    self, HookBoundaryError, HookIdentity, MissingPointBehavior, PointMismatchBehavior,
-};
+use agent_control_spec::wire::{self, HookBoundaryError, HookIdentity, MissingPointBehavior};
 use agent_control_spec::{
     ActivatedPolicy, InMemoryRegoBundle, InterceptionPoint, Limits, Manifest, Runtime,
     RuntimeError, SafetyLevel, SegmentOutcome, StreamError, StreamSession, StreamSessionConfig,
@@ -529,7 +527,6 @@ fn intercept(py: Python<'_>, handle: &RuntimeHandle, context_json: &str) -> PyRe
             prepared,
             HookIdentity::StripAndInject(agent_id.as_deref()),
             MissingPointBehavior::FailClosedDeny,
-            PointMismatchBehavior::FailClosedDeny,
             |_point, snapshot| handle.runtime.evaluate(&snapshot),
         )
     })
@@ -925,7 +922,6 @@ fn policy_evaluate(
             prepared,
             HookIdentity::StripAndInject(agent_id.as_deref()),
             MissingPointBehavior::BoundaryError,
-            PointMismatchBehavior::FailClosedDeny,
             |v08_point, snapshot| {
                 let parsed: InterceptionPoint = v08_point
                     .as_str()
@@ -1289,6 +1285,12 @@ fn validate_transform_path(path: &str) -> PyResult<()> {
     wire::validate_transform_path(path).map_err(PyValueError::new_err)
 }
 
+/// Measure the RFC 8785 (JCS) canonical UTF-8 byte length of a JSON document.
+#[pyfunction]
+fn canonical_json_len(raw: &str) -> PyResult<usize> {
+    wire::canonical_json_len(raw).map_err(PyValueError::new_err)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<RuntimeHandle>()?;
@@ -1326,6 +1328,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(supported_manifest_versions, m)?)?;
     m.add_function(wrap_pyfunction!(parse_rego_ast, m)?)?;
     m.add_function(wrap_pyfunction!(validate_transform_path, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical_json_len, m)?)?;
     m.add("REGORUS_AST_VERSION", "0.12.0")?;
     Ok(())
 }

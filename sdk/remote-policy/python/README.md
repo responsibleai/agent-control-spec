@@ -45,20 +45,21 @@ using the enforced result before running a tool.
 
 ## Install
 
-Install the optional polling package alongside the matching core SDK:
+Until the first Agent Hooks 0.8 (`0.5.0`+) packages are published on PyPI,
+install both distributions from a repository checkout (published `0.4.0b2`
+speaks Agent Hooks 0.1 and does not export `HookVerdict`):
 
 ```sh
-python -m pip install "agent-control-spec==0.4.0b2" "agent-control-spec-remote-policy==0.4.0b2"
+python -m pip install ./sdk/python ./sdk/remote-policy/python
 # Only when using the Azure adapter:
-python -m pip install "agent-control-spec==0.4.0b2" "agent-control-spec-remote-policy[azure]==0.4.0b2"
+python -m pip install ./sdk/python "./sdk/remote-policy/python[azure]"
 ```
 
-Python 3.11 or later is required. For source development, run
-`python -m pip install ./sdk/python ./sdk/remote-policy/python` from the
-repository root; building the native dependency also requires its Rust build tools.
-The optional package requires `agent-control-spec>=0.4.0b2,<0.5`,
-`httpx>=0.28.1,<0.29`, and `PyYAML>=6.0.3,<7`. The Azure extra adds
-`azure-identity>=1.25.3,<2` and `aiohttp>=3.14.4,<4`.
+Python 3.11 or later is required; building the native core dependency from
+source also requires Rust build tools. The optional package requires a matching
+Agent Hooks 0.8 core (`0.5.0`+ once published), `httpx>=0.28.1,<0.29`, and
+`PyYAML>=6.0.3,<7`. The Azure extra adds `azure-identity>=1.25.3,<2` and
+`aiohttp>=3.14.4,<4`.
 
 ## Use and ownership
 
@@ -234,14 +235,15 @@ Injected credentials remain caller-owned, including after cleanup failure.
 
 ### Managed integration compatibility and release gate
 
-Managed activation requires `MANAGED_ACTIVATION_API_VERSION == 2` in both core
-and optional distributions (bumped from 1 for Agent Hooks 0.8 `HookVerdict` and
-trusted `evaluate_for_agent` routing). The optional managed export is lazy:
-ordinary package,
-star, poller, auth, source, client and evaluator imports remain supported with an
-older core exposing the existing low-level APIs. `RemotePolicyFileLoader` is
-included in `__all__` only when the core has this capability. Explicit managed
-lookup/import on old core raises an actionable `PolicyUsageError`.
+This package requires an Agent Hooks 0.8 `agent-control-spec` core exporting
+`HookVerdict` (`0.5.0` line or later); importing it against an older 0.1 core
+(such as `0.4.0b2`) fails with `ImportError`. Managed activation additionally
+requires `MANAGED_ACTIVATION_API_VERSION == 2` in both core and optional
+distributions (bumped from 1 for Agent Hooks 0.8 `HookVerdict` and trusted
+`evaluate_for_agent` routing). The optional managed export is lazy:
+`RemotePolicyFileLoader` is included in `__all__` only when the core declares
+capability 2, and explicit managed lookup/import on a core lacking capability 2
+raises an actionable `PolicyUsageError`.
 `hasattr(package, "RemotePolicyFileLoader")` deliberately raises the same error
 on an unsupported core, rather than returning `False`; discovery should check
 the core capability or `__all__` instead. New core with an old optional package

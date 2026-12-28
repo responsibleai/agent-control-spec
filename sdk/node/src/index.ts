@@ -11,6 +11,8 @@
  * `runtime_error:*` namespace.
  */
 
+import { types as utilTypes } from "node:util";
+
 // The JSON-string shape host callbacks take on the native boundary. A
 // Promise is accepted so an async dispatcher can serve `intercept`,
 // whose evaluation runs off the JS thread and waits for it; on the
@@ -160,8 +162,8 @@ export interface ToolResult {
 
 /** Common fields shared by Agent Hooks 0.8 requests. */
 export interface HookRequestBase {
-  readonly spec?: typeof AGENT_HOOKS_SPEC;
-  readonly timestamp?: string;
+  readonly spec: typeof AGENT_HOOKS_SPEC;
+  readonly timestamp: string;
   readonly interception_point: InterceptionPoint;
   readonly trace?: Readonly<Record<string, unknown>>;
   readonly extensions?: Readonly<Record<string, unknown>>;
@@ -215,12 +217,7 @@ export interface AgentShutdownRequest extends HookRequestBase {
   readonly summary: Readonly<Record<string, unknown>>;
 }
 
-/** Bare ACS snapshot without an Agent Hooks `spec` envelope. */
-export type BareSnapshotRequest = Readonly<Record<string, unknown>> & {
-  readonly spec?: undefined;
-};
-
-/** Any Agent Hooks 0.8 request object (or bare snapshot) accepted by ACS. */
+/** Any Agent Hooks 0.8 request object accepted by ACS. */
 export type HookRequest =
   | AgentStartupRequest
   | InputRequest
@@ -229,8 +226,7 @@ export type HookRequest =
   | PreToolCallRequest
   | PostToolCallRequest
   | OutputRequest
-  | AgentShutdownRequest
-  | BareSnapshotRequest;
+  | AgentShutdownRequest;
 
 /** Interceptor contract implemented by {@link AcsInterceptor}. */
 export interface Interceptor {
@@ -253,14 +249,35 @@ function validateAgentId(agentId: string | undefined): string | null {
 }
 
 function serializeJsonStrict(value: unknown, what: string): string {
-  // Reject NaN/Infinity rather than letting JSON.stringify silently turn them
-  // into null, matching Python's allow_nan=False and strict 0.8 JSON rules.
-  const serialized = JSON.stringify(value, (_key, item: unknown) => {
-    if (typeof item === "number" && !Number.isFinite(item)) {
-      throw new TypeError(`${what} contains a non-finite number (NaN or Infinity)`);
-    }
-    return item;
-  });
+  // Reject NaN/Infinity (including boxed Number objects) and lossy array
+  // entries (undefined, functions, symbols, sparse holes) rather than letting
+  // JSON.stringify silently turn them into null.
+  const serialized = JSON.stringify(
+    value,
+    function (this: unknown, _key: string, item: unknown): unknown {
+      if (Array.isArray(this)) {
+        if (
+          item === undefined ||
+          typeof item === "function" ||
+          typeof item === "symbol"
+        ) {
+          throw new TypeError(
+            `${what} contains an unsupported array element (${typeof item})`,
+          );
+        }
+      }
+      let num: number | undefined;
+      if (typeof item === "number") {
+        num = item;
+      } else if (utilTypes.isNumberObject(item)) {
+        num = Number.prototype.valueOf.call(item);
+      }
+      if (num !== undefined && !Number.isFinite(num)) {
+        throw new TypeError(`${what} contains a non-finite number (NaN or Infinity)`);
+      }
+      return num !== undefined ? num : item;
+    },
+  );
   if (typeof serialized !== "string") {
     throw new TypeError(`${what} must be JSON-serializable`);
   }
@@ -277,20 +294,32 @@ const LONE_SURROGATE_RE =
   /(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:[^\uDC00-\uDFFF]|$)/;
 
 function assertIJsonValue(value: unknown, label: string): void {
-  if (value === null || typeof value === "boolean") {
+  if (value === null || typeof value === "boolean" || utilTypes.isBooleanObject(value)) {
     return;
   }
+  let num: number | undefined;
   if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
+    num = value;
+  } else if (utilTypes.isNumberObject(value)) {
+    num = Number.prototype.valueOf.call(value);
+  }
+  if (num !== undefined) {
+    if (!Number.isFinite(num)) {
       throw new Error(`${label} contains a non-finite number`);
     }
-    if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
+    if (Number.isInteger(num) && !Number.isSafeInteger(num)) {
       throw new Error(`${label} contains an integer outside I-JSON safe range`);
     }
     return;
   }
+  let str: string | undefined;
   if (typeof value === "string") {
-    if (LONE_SURROGATE_RE.test(value)) {
+    str = value;
+  } else if (utilTypes.isStringObject(value)) {
+    str = String.prototype.valueOf.call(value);
+  }
+  if (str !== undefined) {
+    if (LONE_SURROGATE_RE.test(str)) {
       throw new Error(`${label} contains a lone UTF-16 surrogate`);
     }
     return;
@@ -314,7 +343,7 @@ function assertIJsonValue(value: unknown, label: string): void {
 }
 
 function validateResponseExtensions(envelope: Record<string, unknown>): void {
-  if (envelope.extensions === undefined) {
+  if (!Object.hasOwn(envelope, "extensions") || envelope.extensions === undefined) {
     return;
   }
   if (!isPlainRecord(envelope.extensions)) {
@@ -346,12 +375,10 @@ function parseHookResponse(wire: string): HookVerdict {
   }
   validateResponseExtensions(parsed);
   const raw = parsed.verdict;
+  assertIJsonValue(raw, "verdict");
   const decision = raw.decision;
   if (decision !== "allow" && decision !== "deny" && decision !== "transform") {
     throw new Error(`native 0.8 response carried invalid decision: ${String(decision)}`);
-  }
-  if (decision === "deny" && (typeof raw.reason !== "string" || raw.reason.length === 0)) {
-    throw new Error("native 0.8 deny verdict requires a non-empty reason");
   }
   if (decision === "transform" && (!isPlainRecord(raw.transform) || Object.keys(raw.transform).length === 0)) {
     throw new Error("native 0.8 transform verdict requires a non-empty transform object");
@@ -683,9 +710,11 @@ export interface AcsInterceptorOptions extends HostHooks {
    */
   maxConcurrency?: number;
   /**
-   * Optional trusted host agent identifier injected as `agent.id` for
-   * Cedar principal resolution. Untrusted request-supplied `agent` and
-   * `envelope.agent` fields are always stripped (Agent Hooks 0.8 §4.1/§4.5).
+   * Trusted host agent identifier injected as `agent.id`. Required for
+   * bundled Cedar policies (which fail closed with
+   * `runtime_error:policy_invocation_failed` when omitted because request
+   * `agent` and `envelope.agent` fields are always stripped per Agent Hooks
+   * 0.8 §4.1/§4.5).
    */
   agentId?: string;
 }
@@ -835,8 +864,10 @@ export interface ActivatedPolicyOptions {
   ) => JsonValue;
   policyDispatcher?: (invocation: PolicyInvocation) => JsonValue;
   /**
-   * Optional trusted host agent identifier injected as `agent.id` for
-   * Cedar principal resolution.
+   * Trusted host agent identifier injected as `agent.id`. Required for
+   * bundled Cedar policies (which fail closed with
+   * `runtime_error:policy_invocation_failed` when omitted because untrusted
+   * request `agent` fields are stripped).
    */
   agentId?: string;
 }
@@ -1482,9 +1513,11 @@ export class StreamSession {
    * Validate and record an Agent Hooks 0.8 verdict against the span
    * `[start, end)` of `sourceType`. Accepts either a {@link HookVerdict}
    * or a {@link HookResponse} envelope (optional valid `extensions` and
-   * unknown top-level response fields are tolerated per §4.5). Hosts are
-   * responsible for correlating the originating evaluation point, task,
-   * and span offsets to this call. Any malformed, wrong-point, or
+   * unknown top-level response fields are tolerated per §4.5). An object
+   * carrying both own `decision` and own `verdict` properties is ambiguous
+   * and settles the session closed with `host_error:verdict_invalid`.
+   * Hosts are responsible for correlating the originating evaluation point,
+   * task, and span offsets to this call. Any malformed, wrong-point, or
    * unserializable verdict settles the session closed with
    * `host_error:verdict_invalid` and throws.
    */
@@ -1500,8 +1533,15 @@ export class StreamSession {
     let wireJson: string | null = null;
     if (isPlainRecord(verdict)) {
       try {
+        const hasVerdict = Object.hasOwn(verdict, "verdict");
+        const hasDecision = Object.hasOwn(verdict, "decision");
+        if (hasVerdict && hasDecision) {
+          throw new Error(
+            "stream verdict object must not carry both 'decision' and 'verdict'",
+          );
+        }
         let candidate: unknown = verdict;
-        if ("verdict" in verdict) {
+        if (hasVerdict) {
           validateResponseExtensions(verdict);
           if (!isPlainRecord(verdict.verdict)) {
             throw new Error("response verdict must be an object");

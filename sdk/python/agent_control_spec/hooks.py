@@ -21,6 +21,8 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final
 
+from agent_control_spec import _native
+
 AGENT_HOOKS_SPEC: Final[str] = "agent-hooks/0.8"
 _EXTENSION_KEY_RE: Final[re.Pattern[str]] = re.compile(r"\A[a-z][a-z0-9_]*\Z")
 _MAX_EXTENSIONS_BYTES: Final[int] = 65_536
@@ -134,7 +136,12 @@ def _freeze_json_value(value: Any) -> Any:
 
 def _thaw_json_value(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {str(key): _thaw_json_value(item) for key, item in value.items()}
+        thawed: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("JSON object keys must be strings")
+            thawed[key] = _thaw_json_value(item)
+        return thawed
     if isinstance(value, tuple):
         return [_thaw_json_value(item) for item in value]
     if isinstance(value, list):
@@ -163,11 +170,17 @@ def _optional_mapping(data: Mapping[str, Any], key: str) -> Mapping[str, Any] | 
 
 
 @dataclass(frozen=True, slots=True)
-class Warning:
+class HookWarning:
     """One non-blocking warning attached to an Agent Hooks 0.8 verdict."""
 
     reason: str | None = None
     message: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason is not None and not isinstance(self.reason, str):
+            raise TypeError("warning reason must be a string or None")
+        if self.message is not None and not isinstance(self.message, str):
+            raise TypeError("warning message must be a string or None")
 
     def to_wire(self) -> dict[str, Any]:
         wire: dict[str, Any] = {}
@@ -178,7 +191,7 @@ class Warning:
         return wire
 
     @classmethod
-    def from_wire(cls, data: Mapping[str, Any]) -> Warning:
+    def from_wire(cls, data: Mapping[str, Any]) -> HookWarning:
         if not isinstance(data, Mapping):
             raise TypeError("warning must be a mapping")
         return cls(
@@ -217,9 +230,9 @@ def _validate_extensions(data: Mapping[str, Any]) -> Mapping[str, Any] | None:
     serialized = json.dumps(
         thawed, allow_nan=False, ensure_ascii=False, separators=(",", ":")
     )
-    if len(serialized.encode("utf-8")) > _MAX_EXTENSIONS_BYTES:
+    if _native.canonical_json_len(serialized) > _MAX_EXTENSIONS_BYTES:
         raise ValueError(
-            f"hook response 'extensions' exceeds {_MAX_EXTENSIONS_BYTES} bytes"
+            f"hook response 'extensions' exceeds {_MAX_EXTENSIONS_BYTES} canonical bytes"
         )
     frozen = _freeze_json_value(raw_ext)
     assert isinstance(frozen, Mapping)
@@ -234,7 +247,7 @@ class HookVerdict:
     reason: str | None = None
     message: str | None = None
     transform: Mapping[str, Any] | None = None
-    warnings: tuple[Warning, ...] = ()
+    warnings: tuple[HookWarning, ...] = ()
     evidence: Mapping[str, Any] | None = None
     approval: Mapping[str, Any] | None = None
     result_labels: tuple[str, ...] = ()
@@ -243,10 +256,10 @@ class HookVerdict:
     def __post_init__(self) -> None:
         if not isinstance(self.decision, Decision):
             object.__setattr__(self, "decision", Decision(self.decision))
-        if self.decision is Decision.DENY and (
-            not isinstance(self.reason, str) or not self.reason
-        ):
-            raise ValueError("deny verdict requires a non-empty reason")
+        if self.reason is not None and not isinstance(self.reason, str):
+            raise TypeError("reason must be a string or None")
+        if self.message is not None and not isinstance(self.message, str):
+            raise TypeError("message must be a string or None")
         if self.transform is not None:
             if not isinstance(self.transform, Mapping) or len(self.transform) == 0:
                 raise ValueError("transform must be a non-empty whole-member mapping")
@@ -255,6 +268,16 @@ class HookVerdict:
             raise ValueError("transform decision requires a transform payload")
         if self.decision is not Decision.TRANSFORM and self.transform is not None:
             raise ValueError("only a transform decision may carry a transform payload")
+        if not isinstance(self.warnings, Sequence) or isinstance(
+            self.warnings, (str, bytes, bytearray)
+        ):
+            raise TypeError("warnings must be a sequence of HookWarning")
+        normalized_warnings: list[HookWarning] = []
+        for warning in self.warnings:
+            if not isinstance(warning, HookWarning):
+                raise TypeError("warnings entries must be HookWarning instances")
+            normalized_warnings.append(warning)
+        object.__setattr__(self, "warnings", tuple(normalized_warnings))
         if self.approval is not None:
             if self.decision is not Decision.DENY:
                 raise ValueError("only a deny decision may carry an approval offer")
@@ -282,7 +305,7 @@ class HookVerdict:
         *,
         reason: str | None = None,
         message: str | None = None,
-        warnings: tuple[Warning, ...] = (),
+        warnings: tuple[HookWarning, ...] = (),
         evidence: Mapping[str, Any] | None = None,
         result_labels: tuple[str, ...] = (),
     ) -> HookVerdict:
@@ -301,7 +324,7 @@ class HookVerdict:
         reason: str,
         *,
         message: str | None = None,
-        warnings: tuple[Warning, ...] = (),
+        warnings: tuple[HookWarning, ...] = (),
         evidence: Mapping[str, Any] | None = None,
         approval: Mapping[str, Any] | None = None,
         result_labels: tuple[str, ...] = (),
@@ -368,7 +391,7 @@ class HookVerdict:
         if "warnings" not in data:
             warnings = ()
         elif isinstance(data["warnings"], list):
-            warnings = tuple(Warning.from_wire(item) for item in data["warnings"])
+            warnings = tuple(HookWarning.from_wire(item) for item in data["warnings"])
         else:
             raise TypeError("verdict.warnings must be a list")
         return cls(

@@ -1,0 +1,8 @@
+{
+  "spec": "agent-hooks/0.8",
+  "timestamp": "2026-01-01T00:00:00Z",
+  "interception_point": "agent_startup",
+  "agent_init": {
+    "tools_registered": ["lookup_account", "wire_transfer"]
+  }
+}

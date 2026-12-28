@@ -250,8 +250,10 @@ impl ActivatedPolicy {
     /// its policy snapshot before setting the trusted ID. Empty and
     /// whitespace-only IDs are rejected.
     ///
-    /// Requests with numbers that the engine cannot represent losslessly
-    /// deny with `runtime_error:request_invalid` before dispatch.
+    /// Requests with mathematically integral numbers outside
+    /// `i64::MIN..=u64::MAX` (in any spelling, including scientific notation)
+    /// or non-integral floats that cannot round-trip losslessly in `f64` deny
+    /// with `runtime_error:request_invalid` before dispatch.
     ///
     /// With the `tokio` feature on a Tokio runtime, the binding admits up
     /// to eight blocking evaluations at a time; excess calls deny. If

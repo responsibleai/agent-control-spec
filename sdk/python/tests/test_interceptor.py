@@ -162,13 +162,74 @@ def test_hook_verdict_replace_resets_raw_json_and_validates_strictly():
         HookVerdict.from_response_json(
             '{"verdict":{"decision":"allow","decision":"deny"}}'
         )
-    with pytest.raises(ValueError):
-        HookVerdict(decision=Decision.DENY, reason=None)
+    reasonless_deny = HookVerdict(decision=Decision.DENY, reason=None)
+    assert reasonless_deny.decision is Decision.DENY
+    assert reasonless_deny.reason is None
+    with pytest.raises(TypeError):
+        HookVerdict(decision=Decision.DENY, reason=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        HookVerdict(decision=Decision.ALLOW, warnings=({"reason": "x"},))  # type: ignore[arg-type]
+
+    import agent_control_spec
+
+    assert "HookWarning" in agent_control_spec.__all__
+    assert "Warning" not in agent_control_spec.__all__
 
     validate_transform_path("$target.content")
     validate_transform_path("$target[0].content")
     with pytest.raises(ValueError):
         validate_transform_path("$snapshot.messages")
+
+
+def test_reasonless_rego_deny_and_escalate_return_deny_on_all_paths(tmp_path):
+    import asyncio
+
+    from agent_control_spec import AsyncAcsInterceptor
+
+    rego = (
+        "package gate\n"
+        'verdict := {"decision": "deny"} if { input.policy_target.value.content == "deny" }\n'
+        'verdict := {"decision": "escalate"} if { input.policy_target.value.content == "escalate" }\n'
+        'default verdict := {"decision": "allow"}\n'
+    )
+    policy_path = tmp_path / "gate.rego"
+    policy_path.write_text(rego, encoding="utf-8")
+    manifest_text = f"""
+agent_control_specification_version: "0.4.0-alpha.1"
+policies:
+  gate:
+    type: rego
+    bundle: {policy_path.name}
+    query: data.gate.verdict
+intervention_points:
+  input:
+    policy_target: "$.input"
+    policy:
+      id: gate
+"""
+    manifest_path = tmp_path / "manifest.yaml"
+    manifest_path.write_text(manifest_text, encoding="utf-8")
+
+    policy = ActivatedPolicy.activate(str(manifest_path))
+    interceptor = AcsInterceptor(str(manifest_path))
+
+    for content, expect_approval in [("deny", False), ("escalate", True)]:
+        req = v08_input(content)
+        for v in (policy.evaluate("input", req), interceptor.intercept(req)):
+            assert v.decision is Decision.DENY
+            assert v.reason is None
+            if expect_approval:
+                assert v.approval is not None
+
+        async def run_async(request=req, want_approval=expect_approval) -> None:
+            async with AsyncAcsInterceptor(policy) as adapter:
+                av = await adapter.intercept(request)
+                assert av.decision is Decision.DENY
+                assert av.reason is None
+                if want_approval:
+                    assert av.approval is not None
+
+        asyncio.run(run_async())
 
 
 def test_result_labels_roundtrip_and_invalid_spec_or_schema_fails_closed():
@@ -220,8 +281,16 @@ intervention_points:
         "internal",
     )
 
-    # Legacy 0.1 spec and schema-invalid 0.8 requests fail closed before dispatch.
+    # Missing spec, legacy 0.1 spec, and schema-invalid 0.8 requests fail closed before dispatch.
     for bad_point, bad_req in [
+        (
+            "post_tool_call",
+            {
+                "interception_point": "post_tool_call",
+                "tool_call": {"id": "c1", "name": "read_db", "args": {}},
+                "tool_result": {"value": "x", "is_error": False},
+            },
+        ),
         (
             "post_tool_call",
             {
@@ -279,10 +348,32 @@ intervention_points:
         HookResponse.from_wire(
             {"verdict": {"decision": "allow"}, "extensions": {"acme": "\ud800"}}
         )
+    with pytest.raises(TypeError):
+        HookResponse.from_wire(
+            {"verdict": {"decision": "allow"}, "extensions": {"ns": {1: "a"}}}
+        )
+    # RFC 8785 canonical byte length cap for extensions (Agent Hooks 0.8 §5.5).
+    canonical_under = HookResponse.from_wire(
+        {"verdict": {"decision": "allow"}, "extensions": {"ns": [1.0] * 20_000}}
+    )
+    assert canonical_under.extensions is not None
+    with pytest.raises(ValueError, match="canonical bytes"):
+        HookResponse.from_wire(
+            {"verdict": {"decision": "allow"}, "extensions": {"ns": [1e20] * 3_100}}
+        )
+    with pytest.raises(ValueError, match="canonical bytes"):
+        HookResponse.from_wire(
+            {"verdict": {"decision": "allow"}, "extensions": {"ns": [1.5e-05] * 7_300}}
+        )
 
     # StreamSession.record_verdict unwraps 0.8 response envelopes with extensions
     # (including scalar §4.4 extension values and unknown outer keys per §4.5),
-    # and fails closed on malformed inner fields, null/newline/NaN/oversized extensions.
+    # thaws MappingProxyType / frozen SDK transforms, and fails closed on
+    # ambiguous dual-key mappings, raising mappings, non-string keys, and
+    # malformed extensions.
+    from collections.abc import Mapping as AbcMapping
+    from types import MappingProxyType
+
     session = StreamSession(response_tasks=["guard"])
     session.observe_text("model_generated", "abcd")
     session.record_verdict(
@@ -292,13 +383,71 @@ intervention_points:
         4,
         {
             "verdict": {"decision": "allow"},
-            "decision": "ignored-unknown-outer-member",
+            "future_field": "ignored-unknown-outer-member",
             "extensions": {"acme": {"checked": True}, "vendor": "v1"},
         },
     )
     assert session.advance("response") == 4
 
+    proxy_session = StreamSession(response_tasks=["guard"])
+    proxy_session.observe_text("model_generated", "abcd")
+    proxy_session.record_verdict(
+        "guard",
+        "model_generated",
+        0,
+        4,
+        MappingProxyType({"decision": "allow"}),
+    )
+    assert proxy_session.advance("response") == 4
+
+    transform_verdict = HookVerdict.from_wire(
+        {
+            "decision": "transform",
+            "transform": {
+                "response": {
+                    "content": "[redacted]",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                }
+            },
+        }
+    )
+    frozen_transform_session = StreamSession(response_tasks=["guard"])
+    frozen_transform_session.observe_text("model_generated", "abcd")
+    frozen_transform_session.record_verdict(
+        "guard",
+        "model_generated",
+        0,
+        4,
+        {"decision": "transform", "transform": transform_verdict.transform},
+    )
+    assert frozen_transform_session.is_ended
+    end_reason = frozen_transform_session.end_reason
+    assert end_reason is not None
+    assert end_reason["kind"] == "rewritten"
+
+    class _ExplodingMapping(AbcMapping):
+        def __getitem__(self, key):
+            raise AttributeError("broken mapping")
+
+        def __iter__(self):
+            yield "decision"
+
+        def __len__(self):
+            return 1
+
     for bad_envelope in [
+        {
+            "decision": "deny",
+            "reason": "blocked",
+            "verdict": {"decision": "allow"},
+        },
+        {
+            "verdict": {"decision": "allow"},
+            "decision": "ignored-unknown-outer-member",
+        },
+        {"decision": "allow", 1: "a"},
+        _ExplodingMapping(),
         {"verdict": {"decision": "allow", "reason": None}},
         {"verdict": {"decision": "allow"}, "extensions": None},
         {"verdict": {"decision": "allow"}, "extensions": {"acme\n": {}}},
@@ -310,6 +459,7 @@ intervention_points:
         with pytest.raises(ValueError):
             bad_session.record_verdict("guard", "model_generated", 0, 4, bad_envelope)
         assert bad_session.advance("response") is None
+        assert bad_session.is_ended
 
 
 def test_local_pinned_async_interceptor_accepts_matching_agent_id():
@@ -335,6 +485,16 @@ intervention_points:
         policy_dispatcher=lambda _inv: {"decision": "allow"},
         agent_id="pinned-agent",
     )
+    unpinned_policy = ActivatedPolicy.from_memory(
+        manifest,
+        {},
+        policy_dispatcher=lambda _inv: {"decision": "allow"},
+    )
+
+    with pytest.raises(ValueError, match="disagrees"):
+        AsyncAcsInterceptor(policy, agent_id="other-agent")
+    with pytest.raises(ValueError, match="Configure agent_id on ActivatedPolicy"):
+        AsyncAcsInterceptor(unpinned_policy, agent_id="some-agent")
 
     async def run() -> None:
         async with AsyncAcsInterceptor(policy) as adapter:
@@ -344,5 +504,13 @@ intervention_points:
             assert verdict.decision is Decision.ALLOW
             with pytest.raises(ValueError, match="disagrees"):
                 await adapter.intercept(v08_input("hello"), agent_id="other-agent")
+
+        async with AsyncAcsInterceptor(unpinned_policy) as unpinned_adapter:
+            with pytest.raises(
+                ValueError, match="only supported for managed remote policies"
+            ):
+                await unpinned_adapter.intercept(
+                    v08_input("hello"), agent_id="some-agent"
+                )
 
     asyncio.run(run())

@@ -48,9 +48,10 @@ const verdict = await acs.intercept({
 ```
 
 Zero-config construction: bundled annotators; Rego policies through the
-in-process Rego evaluator, Cedar through the built-in evaluator, `test`
-policies through their embedded verdict. Custom policies require a host
-dispatcher and fail closed under this construction. The bundled
+in-process Rego evaluator, Cedar through the built-in evaluator (note:
+bundled Cedar policies require `{ agentId }` so the engine can construct
+the Cedar principal), `test` policies through their embedded verdict. Custom
+policies require a host dispatcher and fail closed under this construction. The bundled
 annotators make HTTPS calls during evaluation when the manifest declares
 annotators, and evaluation blocks for the annotator budget. A manifest
 with no annotators makes no network call.
@@ -65,7 +66,9 @@ native thread or async custom dispatcher: the evaluation keeps its
 `maxConcurrency` slot until it finishes, so custom dispatchers must enforce
 finite deadlines. Pass trusted host identity via `{ agentId }` on
 `AcsInterceptor` or `ActivatedPolicy`; untrusted request `agent` /
-`envelope.agent` fields are stripped before evaluation.
+`envelope.agent` fields are stripped before evaluation, so Cedar policies
+fail closed with `runtime_error:policy_invocation_failed` unless `agentId`
+is configured.
 
 ## Activating a policy version
 
