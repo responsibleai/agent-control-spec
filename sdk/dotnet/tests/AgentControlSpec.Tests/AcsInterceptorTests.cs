@@ -7,6 +7,8 @@
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using ResponsibleAI.AgentHooks;
 using Xunit;
 
@@ -151,6 +153,10 @@ public sealed class AcsInterceptorTests
                 policy_target: "$.input"
                 policy:
                   id: gate
+              pre_tool_call:
+                policy_target: "$.tool_call.args"
+                policy:
+                  id: gate
             """);
         return manifest;
     }
@@ -208,6 +214,113 @@ public sealed class AcsInterceptorTests
         finally
         {
             Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CancellationDuringContextSerializationSkipsEvaluation()
+    {
+        var dir = Directory.CreateTempSubdirectory("acs-cancel-snapshot").FullName;
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var calls = 0;
+            using var interceptor = AcsHostInterceptor.FromPath(
+                WriteBlockingManifest(dir),
+                policy: _ =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return """{"decision":"allow"}""";
+                },
+                maxConcurrency: 1);
+
+            var options = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+            options.Converters.Add(new CancelOnWriteConverter(cts));
+            var wireRequest = HookSerializer.Serialize(InputRequest("cancelled"));
+            wireRequest["input"]!["content"] = JsonValue.Create(
+                "cancelled", (JsonTypeInfo<string>)options.GetTypeInfo(typeof(string)));
+            var call = new HookCall(InterceptionPoint.Input, wireRequest, TimeSpan.FromSeconds(10));
+            Assert.False(cts.IsCancellationRequested);
+
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => interceptor.InterceptAsync(call, cts.Token));
+
+            Assert.Equal(cts.Token, cancelled.CancellationToken);
+            var next = await interceptor.InterceptAsync(
+                new HookCall(
+                    InterceptionPoint.Input,
+                    HookSerializer.Serialize(InputRequest("next")),
+                    TimeSpan.FromSeconds(10)));
+            var responded = Assert.IsType<HookOutcome.Responded>(next);
+            Assert.Equal("allow", responded.Body["verdict"]?["decision"]?.GetValue<string>());
+            Assert.Equal(1, Volatile.Read(ref calls));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task CancellationDuringTypedRequestSerializationSkipsEvaluation()
+    {
+        var dir = Directory.CreateTempSubdirectory("acs-cancel-typed-snapshot").FullName;
+        try
+        {
+            using var cts = new CancellationTokenSource();
+            var calls = 0;
+            using var interceptor = AcsHostInterceptor.FromPath(
+                WriteBlockingManifest(dir),
+                policy: _ =>
+                {
+                    Interlocked.Increment(ref calls);
+                    return """{"decision":"allow"}""";
+                },
+                maxConcurrency: 1);
+
+            var args = new JsonObject
+            {
+                ["q"] = JsonValue.Create(new CancelOnRead(cts)),
+            };
+            var req = PreToolRequest("t1", "search", args);
+            Assert.False(cts.IsCancellationRequested);
+
+            var cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => interceptor.OnPreToolCallAsync(req, cts.Token));
+
+            Assert.Equal(cts.Token, cancelled.CancellationToken);
+            var next = await interceptor.OnPreToolCallAsync(
+                PreToolRequest("t2", "search", new JsonObject { ["q"] = "next" }));
+            Assert.IsType<AllowVerdict>(next.Verdict);
+            Assert.Equal(1, Volatile.Read(ref calls));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private sealed class CancelOnWriteConverter(CancellationTokenSource cts) : JsonConverter<string>
+    {
+        public override string Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)
+        {
+            cts.Cancel();
+            writer.WriteStringValue(value);
+        }
+    }
+
+    private sealed class CancelOnRead(CancellationTokenSource cts)
+    {
+        public string Value
+        {
+            get
+            {
+                cts.Cancel();
+                return "cancelled";
+            }
         }
     }
 
